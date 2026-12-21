@@ -47,15 +47,22 @@ reported as stable rules AG001–AG010 with remediation.
 
 ## Installation
 
-Requires Node.js 24+ and pnpm.
+Requires Node.js 24+.
+
+The npm package is not published yet. After its first public release, install the CLI globally:
 
 ```sh
-pnpm install
+npm install --global @zarzmra/permission-surface
+permission-surface --help
+```
+
+To run from a source checkout instead:
+
+```sh
+pnpm install --frozen-lockfile
 pnpm build
 node dist/cli.js --help
 ```
-
-Not yet published to npm.
 
 ## Quick start
 
@@ -122,14 +129,13 @@ name without reading their contents.
 
 ## Supported environments
 
-Node.js 24+. Verified on Linux. CI is configured to run the full check and
-coverage suite on `ubuntu-latest`, `macos-latest`, and `windows-latest` with
-Node 24; macOS and Windows are not yet verified until that matrix has run.
-On Windows, file-symlink creation needs a privilege the test process may not
-hold, so the symlink-specific tests are skipped there with the reason stated
-in the test; the directory-symlink case runs through a junction and the CLI
-exit codes run through `node dist/cli.js`, the entrypoint the npm `.cmd`
-shim launches.
+Node.js 24+. The current GitHub Actions matrix has passed on Ubuntu, macOS,
+and Windows; each job runs the frozen-lockfile install, full check, and
+coverage suite. On Windows, creating file symlinks may require a privilege
+the test process does not have, so only those privilege-dependent file-symlink
+tests are skipped with an explicit reason. Directory-symlink coverage runs
+through a junction, and CLI exit-code checks invoke `node dist/cli.js`, the
+JavaScript entry point launched by the npm `.cmd` shim.
 
 ## Limitations
 
