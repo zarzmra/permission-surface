@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { Command } from "commander";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { Command, CommanderError } from "commander";
 import {
   TOOL_NAME,
   VERSION,
@@ -21,7 +23,10 @@ export function createProgram(): Command {
     .description("Scan a project directory (read-only). Defaults to the current directory.")
     .argument("[path]", "directory to scan", ".")
     .option("--format <format>", "output format: terminal or json", "terminal")
-    .option("--severity <level>", "minimum severity: low, medium, high, or critical")
+    .option(
+      "--severity <level>",
+      "display only findings at or above: low, medium, high, or critical (exit code still reflects all findings)",
+    )
     .option("--no-secrets", "skip the Secretlint secret scan")
     .action(
       async (target: string, opts: { format: string; severity?: string; secrets: boolean }) => {
@@ -70,10 +75,47 @@ export function createProgram(): Command {
         `${info.id}  ${info.title} (${info.severity})\n\n${info.description}\n\nRemediation:\n${info.remediation}`,
       );
     });
+  // Usage errors must surface as exit 2, not Commander's default 1 (which
+  // means "high/critical findings or incomplete analysis" for this tool).
+  program.exitOverride();
+  for (const sub of program.commands) sub.exitOverride();
   return program;
 }
 
-const entry = process.argv[1] ?? "";
-if (entry.endsWith("cli.js") || entry.endsWith("cli.ts")) {
-  await createProgram().parseAsync(process.argv);
+export async function main(argv: string[] = process.argv): Promise<number> {
+  const program = createProgram();
+  if (argv.length <= 2) {
+    console.error(program.helpInformation());
+    return 2;
+  }
+  try {
+    await program.parseAsync(argv);
+    return typeof process.exitCode === "number" ? process.exitCode : 0;
+  } catch (err) {
+    if (err instanceof CommanderError) {
+      // --help / --version exit 0; every usage error exits 2.
+      return err.exitCode === 0 ? 0 : 2;
+    }
+    console.error(err instanceof Error ? err.message : String(err));
+    return 2;
+  }
+}
+
+/**
+ * True when this module is the process entrypoint, including when invoked
+ * through the installed bin symlink (whose name is the command name, not
+ * cli.js). Comparing realpaths handles both cases.
+ */
+function isEntrypoint(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isEntrypoint()) {
+  process.exitCode = await main();
 }

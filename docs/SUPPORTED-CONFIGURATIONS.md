@@ -9,3 +9,8 @@
 
 Other JSON files are still secret-scanned, but permission semantics are only
 inferred where the format explicitly expresses them.
+
+Permission strings are only treated as grants inside allow-style lists
+(`allow`, `allowedTools`, `autoApprove`, `alwaysAllow`, `permissions.allow`,
+`permissions` arrays). Entries under `deny`/`ask` or deny-style lists
+(`disallowedTools`, `deniedTools`, ...) are never reported as granted.

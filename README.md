@@ -18,16 +18,30 @@ reported as stable rules AG001–AG010 with remediation.
 ## Features
 
 - Secret detection via `@secretlint/core` recommended preset, values always redacted.
-- Parses `mcpServers`, VS Code `servers`, and OpenCode `mcp` configuration shapes.
-- Flags literal secret env values while accepting `${VAR}` / `{env:VAR}` references.
-- Flags shell execution grants, broad paths (`/`, `~`, `$HOME`), pre-approved
-  delete-style tools, wildcard network, escaping symlinks/paths, `.env`/key references.
+- Parses `mcpServers`, VS Code `servers`, and OpenCode `mcp` configuration shapes,
+  including `.claude.json` (with nested per-project `mcpServers`) and JSONC
+  (comments/trailing commas, e.g. `.vscode/mcp.json`).
+- Flags literal secrets while accepting clean `${VAR}` / `{env:VAR}` references:
+  secret-named env/header values, URLs with embedded passwords,
+  `${VAR:-literal}` fallbacks, literal `Authorization` headers, `private_key` fields.
+- Flags shell/inline-code execution grants (including `sh -ec`, `python3 -c`),
+  broad paths (`Read(**)`, `Read(/)`; scoped `Read(/home/user/project/**)` is fine),
+  pre-approved delete-style tools/commands (`Bash(rm *)`), wildcard network
+  (`allowedDomains: ["**"]`), escaping symlinks/paths, `.env`/key references.
+- Permission context matters: `permissions.deny`/`ask` and deny-style lists are
+  never reported as granted permissions; only allow-style lists are.
 - Remote servers reported by origin only; plain `http` is high severity.
 - Read-only: never modifies files, never executes configured commands, never
   connects to servers, no telemetry, nothing transmitted.
 - Ignores `node_modules`, `.git`, `dist`, `build`, `coverage`, `.next`, `.turbo`,
   plus a documented subset of `.gitignore`; size and depth limits apply.
-- Terminal/JSON output, `--severity` filter, `--no-secrets`, `explain <id>`.
+- Terminal/JSON output, `--severity` display filter, `--no-secrets`, `explain <id>`.
+- Incomplete analysis is explicit, never a silent clean: oversized files,
+  over-depth directories, gitignored sensitive/config files, symlinks, and
+  unparseable configs are listed under "Not audited" (terminal and JSON
+  `skipped`, with `complete: false`) and force exit code 1.
+- Evidence redaction covers generic secret-shaped values hiding in server
+  names, tool names, path segments, host labels, and file names.
 
 ## Installation
 
@@ -53,8 +67,19 @@ node dist/cli.js explain AG001
 
 ## Usage
 
-Exit codes: `0` no high/critical findings, `1` high or critical findings,
+Exit codes: `0` complete analysis with no high/critical findings, `1` high or
+critical findings **or incomplete analysis** (anything listed as not audited),
 `2` invalid CLI usage or missing target.
+
+`--severity <level>` only filters which findings are displayed (at or above
+the level). The summary always counts all findings and the exit code always
+reflects all findings, so `--severity critical` cannot turn existing high
+findings into a clean exit 0.
+
+Symlinks inside the scanned tree are not followed and are listed as not
+audited (escaping ones also raise AG008 and are never read). An explicitly
+named symlink-to-directory target is resolved and audited; a
+symlink-to-external-file target raises AG008 and its content is not read.
 
 ## Examples
 
@@ -69,6 +94,7 @@ Target
   Path: .
   Files inspected: 3
   Configurations found: 1
+  Analysis complete: yes
 Security findings
 HIGH  AG003  Dangerous command execution
   File: .mcp.json
@@ -100,7 +126,15 @@ Node.js 24+ on Linux (verified). macOS/Windows not yet verified on real machines
 
 - Not a certified security product; it cannot detect every vulnerability.
 - `.gitignore` support is a subset (no negations, no nested ignore files).
-- JSONC configs are reported as unparseable (AG010), not silently reinterpreted.
+- JSONC is parsed by stripping comments/trailing commas; a config that still
+  cannot be parsed raises AG010 and is listed as not audited (exit 1).
+- Ordinary gitignored files and ignored directories (`node_modules`, `dist`,
+  ...) are out of scope by design; gitignored sensitive/config files are
+  listed as not audited instead of silently skipped.
+- Evidence redaction of generic values is heuristic (secret-shaped tokens);
+  a short or plain-word secret in a name could still be shown. Known
+  credential shapes are always redacted and secret values are never printed
+  as evidence.
 - Gitleaks is not bundled; git-history scanning is out of scope.
 
 ## Development
