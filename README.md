@@ -17,7 +17,10 @@ reported as stable rules AG001–AG010 with remediation.
 
 ## Features
 
-- Secret detection via `@secretlint/core` recommended preset, values always redacted.
+- Secret detection via the `@secretlint/core` recommended preset, plus
+  supplemental rules for key formats the preset does not report (OpenAI
+  `sk-proj-`/`sk-svcacct-`/`sk-admin-`, GitHub `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`
+  and `github_pat_`); values always redacted.
 - Parses `mcpServers`, VS Code `servers`, and OpenCode `mcp` configuration shapes,
   including `.claude.json` (with nested per-project `mcpServers`) and JSONC
   (comments/trailing commas, e.g. `.vscode/mcp.json`).
@@ -40,8 +43,15 @@ reported as stable rules AG001–AG010 with remediation.
 - Incomplete analysis is explicit, never a silent clean: oversized files,
   over-depth directories, gitignored sensitive/config files (including
   inside gitignored directories), uninterpretable `.gitignore` rules,
-  symlinks, and unparseable configs are listed under "Not audited" (terminal
-  and JSON `skipped`, with `complete: false`) and force exit code 1.
+  symlinks, unparseable configs and **agent configurations in formats it
+  does not interpret** (Codex `.codex/*.toml`, Windsurf `mcp_config.json`,
+  Continue `.continue/*.yaml`, Gemini CLI files other than
+  `.gemini/settings.json`, Aider, and other `*mcp*.json|toml|yaml` files) are
+  listed under "Not audited" (terminal and JSON `skipped`, reason
+  `unsupported format`, with `complete: false`) and force exit code 1.
+- A disabled secret scan is never hidden: `--no-secrets` sets
+  `secretScan: false` in JSON and prints `Secret scan: DISABLED` in the
+  terminal.
 - Evidence redaction covers generic secret-shaped values hiding in server
   names, tool names, path segments, host labels, and file names.
 
@@ -56,22 +66,20 @@ npm install --global @zarzmra/permission-surface
 permission-surface --help
 ```
 
-To run from a source checkout instead:
+Or run it once without installing:
 
 ```sh
-pnpm install --frozen-lockfile
-pnpm build
-node dist/cli.js --help
+npx @zarzmra/permission-surface scan .
 ```
 
 ## Quick start
 
 ```sh
-node dist/cli.js scan .
-node dist/cli.js scan . --format json
-node dist/cli.js scan . --severity high
-node dist/cli.js scan . --no-secrets
-node dist/cli.js explain AG001
+permission-surface scan .
+permission-surface scan . --format json
+permission-surface scan . --severity high
+permission-surface scan . --no-secrets   # reported as "Secret scan: DISABLED"
+permission-surface explain AG001
 ```
 
 ## Usage
@@ -155,8 +163,27 @@ JavaScript entry point launched by the npm `.cmd` shim.
   credential shapes are always redacted and secret values are never printed
   as evidence.
 - Gitleaks is not bundled; git-history scanning is out of scope.
+- Secret detection covers what the Secretlint recommended preset reports
+  plus the supplemental OpenAI/GitHub rules above. The preset validates some
+  token checksums, so a fictional or malformed token may only be caught by
+  the supplemental rules (or, inside a supported configuration, by AG002).
+  Other providers' new key formats may not be detected; a clean secret scan
+  is not proof that no credential is present.
+- Agent configurations in unsupported formats are listed as not audited;
+  their permissions are not interpreted, but their content is still
+  secret-scanned.
 
 ## Development
+
+To run from a source checkout:
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build
+node dist/cli.js --help
+```
+
+Checks:
 
 ```sh
 pnpm install --frozen-lockfile
@@ -180,5 +207,4 @@ MIT, Copyright (c) 2026 zarzmra.
 ## Other zarzmra developer tools
 
 - [mcp-wiring](https://github.com/zarzmra/mcp-wiring) — diagnose, validate and troubleshoot Model Context Protocol server configurations.
-- [permission-surface](https://github.com/zarzmra/permission-surface) — audit local AI-agent permissions, configuration risks and exposed secrets.
 - [touched-tests](https://github.com/zarzmra/touched-tests) — run the tests affected by your Git changes.

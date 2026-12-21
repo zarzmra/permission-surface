@@ -19,7 +19,7 @@ export const RULES: Record<string, RuleInfo> = {
     id: "AG001",
     title: "Plaintext secret detected",
     description:
-      "A credential-shaped value was found in a file by the Secretlint engine. The value is never printed.",
+      "A credential-shaped value was found in a file by the Secretlint engine, or by one of the supplemental rules for modern key formats (OpenAI sk-proj-/sk-svcacct-/sk-admin-, GitHub ghp_/gho_/ghu_/ghs_/ghr_ and github_pat_). The value is never printed.",
     remediation:
       "Remove the exposed credential, rotate it if it was real, and reference it through an environment variable instead.",
     severity: "high",
@@ -131,6 +131,15 @@ export interface ScanResult {
   /** False when anything in scope could not be audited; see `skipped`. */
   complete: boolean;
   skipped: SkippedEntry[];
+  /**
+   * Agent configuration files found in a format or location whose
+   * permission semantics this tool does not interpret (Codex TOML, Windsurf,
+   * Continue YAML, ...). Each one is also listed in `skipped` and makes the
+   * analysis incomplete.
+   */
+  unsupportedConfigurations: number;
+  /** False when the secret scan was disabled (--no-secrets). */
+  secretScan: boolean;
   severityFilter?: Severity;
 }
 export interface ScanOptions {
@@ -251,6 +260,36 @@ function isConfigFile(rel: string): boolean {
     rel.includes(".vscode/") ||
     /(^|\/)service-account[^/]*\.json$/i.test(rel)
   );
+}
+/**
+ * Agent/MCP configuration locations that are recognized but NOT interpreted.
+ * Finding one must never yield a clean, complete audit: it is listed under
+ * `skipped` as an unsupported format. Returns a short format label, or
+ * undefined for anything else.
+ */
+export function unsupportedConfigKind(rel: string): string | undefined {
+  const lower = rel.toLowerCase();
+  const base = path.posix.basename(lower);
+  const ext = path.posix.extname(base);
+  if (isConfigFile(rel)) return undefined; // interpreted
+  const structured = [".json", ".jsonc", ".toml", ".yaml", ".yml"].includes(ext);
+  if (!structured) return undefined;
+  if (/(^|\/)\.codex\//.test(lower)) return "Codex (TOML)";
+  if (/(^|\/)\.windsurf\//.test(lower) || /(^|\/)\.codeium\//.test(lower)) return "Windsurf";
+  if (/(^|\/)\.continue\//.test(lower)) return "Continue";
+  if (/(^|\/)\.gemini\//.test(lower)) return "Gemini CLI";
+  if (/(^|\/)\.(aider\.conf\.ya?ml)$/.test(lower)) return "Aider";
+  // Any other structured file whose name says it configures MCP servers
+  // (mcp_config.json, cline_mcp_settings.json, mcp.yaml, mcp-servers.toml).
+  if (/(^|[^a-z])mcp([^a-z]|$)/.test(base)) {
+    if (ext === ".toml") return "MCP (TOML)";
+    if (ext === ".yaml" || ext === ".yml") return "MCP (YAML)";
+    return "MCP (unrecognized JSON layout or file name)";
+  }
+  return undefined;
+}
+function isAgentConfigPath(rel: string): boolean {
+  return isConfigFile(rel) || unsupportedConfigKind(rel) !== undefined;
 }
 function isSensitiveFile(rel: string): boolean {
   return SENSITIVE_NAME.test(rel) && path.posix.basename(rel) !== ".env.example";
@@ -777,7 +816,7 @@ async function walk(
           // but a sensitive/configuration file there must never disappear
           // from the audit: the agent can still read it even though git
           // cannot see it.
-          if (isSensitiveFile(rel) || isConfigFile(rel)) {
+          if (isSensitiveFile(rel) || isAgentConfigPath(rel)) {
             skipped.push(
               skippedEntry(
                 rel,
@@ -789,13 +828,13 @@ async function walk(
         }
         if (isIgnoredWithSets(activeSets, rel, false)) {
           // Same rule for a directly gitignored sensitive/config file.
-          if (isSensitiveFile(rel) || isConfigFile(rel)) {
+          if (isSensitiveFile(rel) || isAgentConfigPath(rel)) {
             skipped.push(skippedEntry(rel, "gitignored sensitive/configuration file; not audited"));
           }
           continue;
         }
         files.push({ abs, rel });
-      } else if (!ignoredAncestor || isSensitiveFile(rel) || isConfigFile(rel)) {
+      } else if (!ignoredAncestor || isSensitiveFile(rel) || isAgentConfigPath(rel)) {
         skipped.push(skippedEntry(rel, "unsupported file type; not audited"));
       }
     }
@@ -1506,6 +1545,31 @@ function analyzeGeneric(
   visit(data, "neutral");
 }
 
+/**
+ * Supplemental rules for current key formats the Secretlint recommended
+ * preset does not report: OpenAI project/service-account/admin keys and
+ * GitHub tokens whose checksum Secretlint validates. Shapes are anchored on
+ * the vendor prefix plus a long body, so ordinary identifiers do not match.
+ */
+const SUPPLEMENTAL_SECRET_RULES: { id: string; pattern: RegExp }[] = [
+  {
+    id: "permission-surface/openai-project-key",
+    pattern: /\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}/g,
+  },
+  { id: "permission-surface/github-fine-grained-pat", pattern: /\bgithub_pat_[A-Za-z0-9_]{50,}/g },
+  { id: "permission-surface/github-token", pattern: /\bgh[pousr]_[A-Za-z0-9]{36,}\b/g },
+];
+function supplementalSecrets(content: string): { ruleId: string; line: number }[] {
+  const hits: { ruleId: string; line: number }[] = [];
+  for (const rule of SUPPLEMENTAL_SECRET_RULES) {
+    for (const m of content.matchAll(rule.pattern)) {
+      const line = content.slice(0, m.index).split("\n").length;
+      hits.push({ ruleId: rule.id, line });
+    }
+  }
+  return hits;
+}
+
 export async function scanSecrets(content: string, file: string): Promise<Finding[]> {
   // Loaded lazily so --help/--version/usage errors stay fast.
   const { lintSource } = await import("@secretlint/core");
@@ -1519,9 +1583,20 @@ export async function scanSecrets(content: string, file: string): Promise<Findin
       },
     },
   });
-  return result.messages.map((m) =>
+  const out = result.messages.map((m) =>
     finding("AG001", file, `[REDACTED] (${m.ruleId})`, "secretlint", { line: m.loc.start.line }),
   );
+  // Supplemental hits only where Secretlint reported nothing on that line.
+  const secretlintLines = new Set(result.messages.map((m) => m.loc.start.line));
+  for (const hit of supplementalSecrets(content)) {
+    if (secretlintLines.has(hit.line)) continue;
+    out.push(
+      finding("AG001", file, `[REDACTED] (${hit.ruleId})`, "permission-surface", {
+        line: hit.line,
+      }),
+    );
+  }
+  return out;
 }
 
 export async function scan(target: string, options: ScanOptions = {}): Promise<ScanResult> {
@@ -1576,6 +1651,7 @@ export async function scan(target: string, options: ScanOptions = {}): Promise<S
     throw new Error(`Unsupported target type: ${target}`);
   }
   let configurationsFound = 0;
+  let unsupportedConfigurations = 0;
   let filesInspected = 0;
   for (const file of files) {
     const fst = await lstat(file.abs).catch(() => undefined);
@@ -1585,6 +1661,16 @@ export async function scan(target: string, options: ScanOptions = {}): Promise<S
     }
     const base = path.posix.basename(file.rel);
     const isConfig = isConfigFile(file.rel);
+    const unsupportedKind = unsupportedConfigKind(file.rel);
+    if (unsupportedKind) {
+      unsupportedConfigurations++;
+      skipped.push(
+        skippedEntry(
+          file.rel,
+          `unsupported format (${unsupportedKind}): agent configuration recognized but its permissions are not interpreted; not audited`,
+        ),
+      );
+    }
     if (isSensitiveFile(file.rel)) {
       findings.push(
         finding(
@@ -1702,6 +1788,8 @@ export async function scan(target: string, options: ScanOptions = {}): Promise<S
     findings: filtered,
     complete: dedupedSkipped.length === 0,
     skipped: dedupedSkipped,
+    unsupportedConfigurations,
+    secretScan: options.secrets !== false,
     ...(options.severity ? { severityFilter: options.severity } : {}),
   };
 }
@@ -1726,7 +1814,11 @@ export function formatTerminal(result: ScanResult, color = false): string {
     `  Path: ${redact(result.target)}`,
     `  Files inspected: ${result.filesInspected}`,
     `  Configurations found: ${result.configurationsFound}`,
-    `  Analysis complete: ${result.complete ? "yes" : "NO — see Not audited below"}`,
+    ...((result.unsupportedConfigurations ?? 0) > 0
+      ? [`  Unsupported configurations (not audited): ${result.unsupportedConfigurations}`]
+      : []),
+    `  Secret scan: ${result.secretScan === false ? "DISABLED (--no-secrets); secrets were not searched" : "on"}`,
+    `  Analysis complete: ${result.complete ? (result.secretScan === false ? "yes, except secrets (secret scan disabled)" : "yes") : "NO — see Not audited below"}`,
     "Security findings",
   ];
   if (result.severityFilter) {
@@ -1742,7 +1834,9 @@ export function formatTerminal(result: ScanResult, color = false): string {
         ? "  No findings shown, but the analysis is incomplete (see Not audited)."
         : total > 0
           ? "  No findings at or above the requested severity (see Summary)."
-          : "  No findings.",
+          : result.configurationsFound === 0
+            ? "  No findings. No agent configuration was recognized, so no permissions were evaluated."
+            : "  No findings.",
     );
   }
   for (const f of result.findings) {

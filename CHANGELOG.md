@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- A project whose agent configuration is in a format this tool does not
+  interpret (Codex TOML, Windsurf `mcp_config.json`, Continue YAML, Gemini
+  CLI, Aider, other `*mcp*.json|toml|yaml`) is no longer reported as
+  "Analysis complete: yes" with exit 0: each such file is listed in `skipped`
+  as `unsupported format`, `complete` is false and the exit code is 1.
+
+### Added
+
+- `ScanResult.unsupportedConfigurations` and `ScanResult.secretScan`;
+  `--no-secrets` is reported in JSON (`secretScan: false`) and in the
+  terminal (`Secret scan: DISABLED`).
+- Supplemental AG001 rules for OpenAI `sk-proj-`/`sk-svcacct-`/`sk-admin-`
+  keys and GitHub `gh[pousr]_` / `github_pat_` tokens that the Secretlint
+  recommended preset does not report.
+- Terminal output says when no agent configuration was recognized.
+
 ### Added
 
 - Initial MVP implementation.

@@ -27,7 +27,10 @@ export function createProgram(): Command {
       "--severity <level>",
       "display only findings at or above: low, medium, high, or critical (exit code still reflects all findings)",
     )
-    .option("--no-secrets", "skip the Secretlint secret scan")
+    .option(
+      "--no-secrets",
+      "skip the secret scan (the output then reports the secret scan as disabled)",
+    )
     .action(
       async (target: string, opts: { format: string; severity?: string; secrets: boolean }) => {
         if (opts.format !== "terminal" && opts.format !== "json") {
