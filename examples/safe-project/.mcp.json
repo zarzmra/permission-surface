@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "docs": { "command": "node", "args": ["server.js", "./docs"], "env": { "API_KEY": "${API_KEY}" } }
+  }
+}

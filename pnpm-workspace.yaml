@@ -1,0 +1,4 @@
+minimumReleaseAgeExclude:
+  - "@secretlint/core@15.1.0"
+  - "@secretlint/profiler@15.1.0"
+  - "@secretlint/types@15.1.0"

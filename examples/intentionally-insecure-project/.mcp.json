@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "shell": { "command": "bash", "args": ["-c", "run-server"] },
+    "files": { "command": "node", "args": ["fs-server.js", "/"], "env": { "API_KEY": "fictional-literal-value" } },
+    "remote": { "url": "http://example.com/mcp" }
+  }
+}
