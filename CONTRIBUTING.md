@@ -1,4 +1,4 @@
-# Contributing to agentguard
+# Contributing to permission-surface
 
 ## Requirements
 

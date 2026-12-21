@@ -15,7 +15,7 @@ import {
 import { createProgram } from "../src/cli.js";
 
 async function project(files: Record<string, string>): Promise<string> {
-  const dir = await mkdtemp(path.join(tmpdir(), "agentguard-"));
+  const dir = await mkdtemp(path.join(tmpdir(), "permission-surface-"));
   for (const [rel, content] of Object.entries(files)) {
     const abs = path.join(dir, rel);
     await mkdir(path.dirname(abs), { recursive: true });

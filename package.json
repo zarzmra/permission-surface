@@ -1,16 +1,16 @@
 {
-  "name": "@zarzmra/agentguard",
+  "name": "@zarzmra/permission-surface",
   "version": "0.1.0",
   "description": "Audit AI agent configurations, MCP permissions, and exposed secrets locally.",
   "license": "MIT",
   "author": "zarzmra",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/zarzmra/agentguard.git"
+    "url": "git+https://github.com/zarzmra/permission-surface.git"
   },
-  "homepage": "https://github.com/zarzmra/agentguard#readme",
+  "homepage": "https://github.com/zarzmra/permission-surface#readme",
   "bugs": {
-    "url": "https://github.com/zarzmra/agentguard/issues"
+    "url": "https://github.com/zarzmra/permission-surface/issues"
   },
   "type": "module",
   "packageManager": "pnpm@12.30.1",
@@ -18,7 +18,7 @@
     "node": ">=24"
   },
   "bin": {
-    "agentguard": "dist/cli.js"
+    "permission-surface": "dist/cli.js"
   },
   "exports": {
     ".": {

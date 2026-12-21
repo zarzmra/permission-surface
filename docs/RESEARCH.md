@@ -1,7 +1,9 @@
-# Research — AgentGuard (provisional internal name)
+# Research — permission-surface
 
-Verified 2026-12-21. Final product name is pending owner decision; several
-existing security/agent-control projects already use similar names.
+Verified 2026-12-21. The product name `permission-surface` was approved
+by the owner on 2026-12-21 after checking GitHub, npm, and general search;
+several existing security/agent-control projects collided with the original
+working title.
 
 ## Existing tools
 
@@ -29,7 +31,7 @@ existing security/agent-control projects already use similar names.
   support, size/depth limits, symlink-escape refusal, sensitive files
   (`.env`, keys) reported by name without reading contents.
 - One report: stable rule ids AG001–AG010, severity filtering, dedupe,
-  provenance (`source: secretlint` vs `agentguard`), terminal + JSON, exit codes.
+  provenance (`source: secretlint` vs `permission-surface`), terminal + JSON, exit codes.
 
 ## Where this product must NOT compete
 

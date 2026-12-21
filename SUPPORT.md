@@ -2,7 +2,7 @@
 
 Open a GitHub issue with:
 
-- agentguard version (`agentguard --version`)
+- permission-surface version (`permission-surface --version`)
 - Node.js version and operating system
 - The exact command and a minimal reproduction
 - Expected vs. actual output

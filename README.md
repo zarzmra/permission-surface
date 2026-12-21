@@ -1,9 +1,6 @@
-# AgentGuard (provisional name)
+# permission-surface
 
 Audit AI agent configurations, MCP permissions, and exposed secrets locally.
-
-> Provisional internal name: the final product name is pending an owner decision
-> because existing projects use similar names.
 
 ## Problem
 
@@ -67,7 +64,7 @@ contains fictional risky configuration for demonstration.
 ## Output
 
 ```text
-AgentGuard (provisional name)
+permission-surface
 Target
   Path: .
   Files inspected: 3
@@ -77,7 +74,7 @@ HIGH  AG003  Dangerous command execution
   File: .mcp.json
   Server: shell
   Evidence: server "shell" runs through a shell
-  Source: agentguard
+  Source: permission-surface
 Summary
   Critical: 0
   High: 1

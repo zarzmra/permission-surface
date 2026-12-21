@@ -3,8 +3,8 @@ import path from "node:path";
 import { lintSource } from "@secretlint/core";
 import { presetRecommend } from "@secretlint/core/builtin";
 
-/** Provisional internal name. Final product name is pending owner decision. */
-export const TOOL_NAME = "agentguard";
+/** Product name approved by the owner on 2026-12-21. */
+export const TOOL_NAME = "permission-surface";
 export const VERSION = "0.1.0";
 
 export type Severity = "critical" | "high" | "medium" | "low";
@@ -242,7 +242,12 @@ async function walk(root: string, maxDepth: number, findings: Finding[]): Promis
           const relReal = path.relative(root, real);
           if (relReal.startsWith("..") || path.isAbsolute(relReal)) {
             findings.push(
-              finding("AG008", rel, "symlink resolves outside the scanned root", "agentguard"),
+              finding(
+                "AG008",
+                rel,
+                "symlink resolves outside the scanned root",
+                "permission-surface",
+              ),
             );
             continue;
           }
@@ -349,7 +354,7 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
       (command && /[;&|`]|\$\(/.test(command))
     ) {
       findings.push(
-        finding("AG003", file, `server "${name}" runs through a shell`, "agentguard", {
+        finding("AG003", file, `server "${name}" runs through a shell`, "permission-surface", {
           server: name,
         }),
       );
@@ -367,7 +372,7 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
             "AG002",
             file,
             `server "${name}" env[${key}] holds a literal value [REDACTED]`,
-            "agentguard",
+            "permission-surface",
             { server: name },
           ),
         );
@@ -384,7 +389,7 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
             "AG004",
             file,
             `server "${name}" is granted broad path "${value.trim()}"`,
-            "agentguard",
+            "permission-surface",
             { server: name },
           ),
         );
@@ -397,7 +402,7 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
             "AG008",
             file,
             `server "${name}" references a path escaping the project`,
-            "agentguard",
+            "permission-surface",
             { server: name },
           ),
         );
@@ -408,7 +413,7 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
             "AG009",
             file,
             `server "${name}" references a sensitive file path`,
-            "agentguard",
+            "permission-surface",
             { server: name },
           ),
         );
@@ -426,7 +431,7 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
         // keep generic origin
       }
       findings.push(
-        finding("AG006", file, `server "${name}" is remote (${origin})`, "agentguard", {
+        finding("AG006", file, `server "${name}" is remote (${origin})`, "permission-surface", {
           server: name,
           severity: insecure ? "high" : "low",
         }),
@@ -438,7 +443,7 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
             "AG010",
             file,
             `remote server "${name}" has no auth headers or OAuth configured`,
-            "agentguard",
+            "permission-surface",
             { server: name },
           ),
         );
@@ -455,7 +460,7 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
                 "AG005",
                 file,
                 `server "${name}" pre-approves destructive tool "${tool}"`,
-                "agentguard",
+                "permission-surface",
                 { server: name },
               ),
             );
@@ -471,9 +476,15 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
       (Array.isArray(domains) && domains.includes("*"))
     ) {
       findings.push(
-        finding("AG007", file, `server "${name}" has unrestricted network access`, "agentguard", {
-          server: name,
-        }),
+        finding(
+          "AG007",
+          file,
+          `server "${name}" has unrestricted network access`,
+          "permission-surface",
+          {
+            server: name,
+          },
+        ),
       );
     }
   }
@@ -481,19 +492,28 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
   const allStrings = stringsOf(data);
   for (const s of allStrings) {
     if (/^Bash\(\*\)$/.test(s) || s === "Bash") {
-      findings.push(finding("AG003", file, "unrestricted Bash permission granted", "agentguard"));
+      findings.push(
+        finding("AG003", file, "unrestricted Bash permission granted", "permission-surface"),
+      );
     }
     if (/^(Edit|Write)\(\*\)$/.test(s)) {
-      findings.push(finding("AG005", file, `unrestricted ${s} permission granted`, "agentguard"));
+      findings.push(
+        finding("AG005", file, `unrestricted ${s} permission granted`, "permission-surface"),
+      );
     }
     if (/^WebFetch\(\*\)$/.test(s) || s === "WebFetch") {
       findings.push(
-        finding("AG007", file, "unrestricted WebFetch permission granted", "agentguard"),
+        finding("AG007", file, "unrestricted WebFetch permission granted", "permission-surface"),
       );
     }
     if (/^(Read|Edit|Write)\((\/|~|\$HOME)/.test(s)) {
       findings.push(
-        finding("AG004", file, `broad filesystem permission "${s.slice(0, 40)}"`, "agentguard"),
+        finding(
+          "AG004",
+          file,
+          `broad filesystem permission "${s.slice(0, 40)}"`,
+          "permission-surface",
+        ),
       );
     }
   }
@@ -538,7 +558,7 @@ export async function scan(target: string, options: ScanOptions = {}): Promise<S
           "AG009",
           file.rel,
           "sensitive file present in scanned tree (contents not read)",
-          "agentguard",
+          "permission-surface",
         ),
       );
       if (base.startsWith(".env")) {
@@ -547,7 +567,7 @@ export async function scan(target: string, options: ScanOptions = {}): Promise<S
             "AG002",
             file.rel,
             ".env file present; keep it out of version control and agent access",
-            "agentguard",
+            "permission-surface",
             { severity: "medium" },
           ),
         );
@@ -573,7 +593,7 @@ export async function scan(target: string, options: ScanOptions = {}): Promise<S
             "AG010",
             file.rel,
             "configuration file could not be parsed as JSON and cannot be audited",
-            "agentguard",
+            "permission-surface",
           ),
         );
       }
@@ -617,7 +637,7 @@ export function exitCodeFor(result: ScanResult): number {
 export function formatTerminal(result: ScanResult, color = false): string {
   const paint = (code: string, s: string): string => (color ? `\x1b[${code}m${s}\x1b[0m` : s);
   const lines: string[] = [
-    paint("1", "AgentGuard (provisional name)"),
+    paint("1", "permission-surface"),
     "Target",
     `  Path: ${result.target}`,
     `  Files inspected: ${result.filesInspected}`,
