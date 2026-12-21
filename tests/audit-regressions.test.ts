@@ -19,9 +19,21 @@ const ids = (findings: { id: string }[]): string[] => findings.map((f) => f.id);
 // Fictional generic secret-shaped value (mixed case + digits, no real credential).
 const GENERIC = "Xk9fQ2mZ8pL4wR7tV3nB";
 
+// Windows has no executable symlink bin (npm generates a .cmd shim there)
+// and creating file symlinks needs a privilege the test process may not
+// hold. The exit-code behavior is therefore exercised on Windows through
+// `node dist/cli.js` (the same entrypoint the shim launches), and only the
+// symlink-specific assertions are skipped there, with the reason stated.
+const IS_WINDOWS = process.platform === "win32";
+
 describe("common: installed bin and Commander exit codes", () => {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   let binLink = "";
+  let cliJs = "";
+  const runBin = (argv: string[]) =>
+    IS_WINDOWS
+      ? spawnSync(process.execPath, [cliJs, ...argv], { encoding: "utf8" })
+      : spawnSync(binLink, argv, { encoding: "utf8" });
   beforeAll(async () => {
     const tsc = path.join(repoRoot, "node_modules", "typescript", "bin", "tsc");
     const build = spawnSync(process.execPath, [tsc, "-p", "tsconfig.json"], {
@@ -29,29 +41,35 @@ describe("common: installed bin and Commander exit codes", () => {
       encoding: "utf8",
     });
     expect(build.status).toBe(0);
-    const cliJs = path.join(repoRoot, "dist", "cli.js");
+    cliJs = path.join(repoRoot, "dist", "cli.js");
     await chmod(cliJs, 0o755);
-    const dir = await mkdtemp(path.join(tmpdir(), "permission-surface-bin-"));
-    binLink = path.join(dir, "permission-surface");
-    await symlink(cliJs, binLink);
+    if (!IS_WINDOWS) {
+      const dir = await mkdtemp(path.join(tmpdir(), "permission-surface-bin-"));
+      binLink = path.join(dir, "permission-surface");
+      await symlink(cliJs, binLink);
+    }
   }, 60_000);
 
-  it("bin invoked through a symlink runs --version and --help (not a no-op)", () => {
-    const version = spawnSync(binLink, ["--version"], { encoding: "utf8" });
-    expect(version.status).toBe(0);
-    expect(version.stdout).toContain("0.1.0");
-    const help = spawnSync(binLink, ["--help"], { encoding: "utf8" });
-    expect(help.status).toBe(0);
-    expect(help.stdout).toContain("scan");
-    expect(help.stdout).toContain("explain");
-  });
+  // Skipped on Windows only: there is no symlink bin to invoke there.
+  it.skipIf(IS_WINDOWS)(
+    "bin invoked through a symlink runs --version and --help (not a no-op)",
+    () => {
+      const version = spawnSync(binLink, ["--version"], { encoding: "utf8" });
+      expect(version.status).toBe(0);
+      expect(version.stdout).toContain("0.1.0");
+      const help = spawnSync(binLink, ["--help"], { encoding: "utf8" });
+      expect(help.status).toBe(0);
+      expect(help.stdout).toContain("scan");
+      expect(help.stdout).toContain("explain");
+    },
+  );
 
   it("Commander usage errors exit 2, not 1", () => {
     for (const argv of [["--nope"], ["bogus-command"], ["explain"], ["scan", "--nope"]]) {
-      const run = spawnSync(binLink, argv, { encoding: "utf8" });
+      const run = runBin(argv);
       expect(run.status, argv.join(" ")).toBe(2);
     }
-    const noArgs = spawnSync(binLink, [], { encoding: "utf8" });
+    const noArgs = runBin([]);
     expect(noArgs.status).toBe(2);
   });
 
@@ -173,7 +191,9 @@ describe("incomplete analysis is explicit, never a silent clean", () => {
     expect(JSON.stringify(r)).toContain("gitignored");
   });
 
-  it("internal symlink is listed as not audited and exit is not 0", async () => {
+  // Skipped on Windows only: creating a file symlink needs a privilege the
+  // test process may not hold; the behavior is covered on POSIX.
+  it.skipIf(IS_WINDOWS)("internal symlink is listed as not audited and exit is not 0", async () => {
     const dir = await project({
       ".mcp.json": JSON.stringify({ mcpServers: { a: { command: "node", args: ["s.js"] } } }),
     });
@@ -192,27 +212,32 @@ describe("incomplete analysis is explicit, never a silent clean", () => {
     });
     const holder = await mkdtemp(path.join(tmpdir(), "permission-surface-link-"));
     const link = path.join(holder, "linked-project");
-    await symlink(real, link);
+    // A junction is the Windows equivalent that needs no special privilege.
+    await symlink(real, link, IS_WINDOWS ? "junction" : "dir");
     const r = await scan(link, { secrets: false });
     expect(r.filesInspected).toBeGreaterThan(0);
     expect(ids(r.findings)).toContain("AG003");
     expect(r.complete).toBe(true);
   });
 
-  it("scan of a symlink-to-external-file reports AG008 and does not read it", async () => {
-    const outside = await project({
-      "evil.json": JSON.stringify({ mcpServers: { s: { command: "bash", args: ["-c", "x"] } } }),
-    });
-    const holder = await mkdtemp(path.join(tmpdir(), "permission-surface-link-"));
-    const link = path.join(holder, ".mcp.json");
-    await symlink(path.join(outside, "evil.json"), link);
-    const r = await scan(link, { secrets: false });
-    expect(ids(r.findings)).toContain("AG008");
-    expect(ids(r.findings)).not.toContain("AG003"); // external content was not read
-    expect(r.filesInspected).toBe(0);
-    expect(r.complete).toBe(false);
-    expect(exitCodeFor(r)).toBe(1);
-  });
+  // Skipped on Windows only: file-symlink creation privilege (see above).
+  it.skipIf(IS_WINDOWS)(
+    "scan of a symlink-to-external-file reports AG008 and does not read it",
+    async () => {
+      const outside = await project({
+        "evil.json": JSON.stringify({ mcpServers: { s: { command: "bash", args: ["-c", "x"] } } }),
+      });
+      const holder = await mkdtemp(path.join(tmpdir(), "permission-surface-link-"));
+      const link = path.join(holder, ".mcp.json");
+      await symlink(path.join(outside, "evil.json"), link);
+      const r = await scan(link, { secrets: false });
+      expect(ids(r.findings)).toContain("AG008");
+      expect(ids(r.findings)).not.toContain("AG003"); // external content was not read
+      expect(r.filesInspected).toBe(0);
+      expect(r.complete).toBe(false);
+      expect(exitCodeFor(r)).toBe(1);
+    },
+  );
 });
 
 describe("evidence redaction of generic secret-shaped values", () => {

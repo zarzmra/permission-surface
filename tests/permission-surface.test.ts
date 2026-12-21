@@ -84,14 +84,19 @@ describe("scan", () => {
     const r = await scan(dir);
     expect(r.findings).toEqual([]);
   });
-  it("symlink escaping root -> AG008 and content not scanned", async () => {
-    const outside = await project({ "secret.txt": FAKE_GHP });
-    const dir = await project({ "ok.txt": "hi" });
-    await symlink(path.join(outside, "secret.txt"), path.join(dir, "link.txt"));
-    const r = await scan(dir);
-    expect(r.findings.map((f) => f.id)).toContain("AG008");
-    expect(r.findings.filter((f) => f.id === "AG001")).toEqual([]);
-  });
+  // Skipped on Windows only: creating a file symlink needs a privilege the
+  // test process may not hold; the behavior is covered on POSIX.
+  it.skipIf(process.platform === "win32")(
+    "symlink escaping root -> AG008 and content not scanned",
+    async () => {
+      const outside = await project({ "secret.txt": FAKE_GHP });
+      const dir = await project({ "ok.txt": "hi" });
+      await symlink(path.join(outside, "secret.txt"), path.join(dir, "link.txt"));
+      const r = await scan(dir);
+      expect(r.findings.map((f) => f.id)).toContain("AG008");
+      expect(r.findings.filter((f) => f.id === "AG001")).toEqual([]);
+    },
+  );
   it(".env presence -> AG009/AG002 without reading contents", async () => {
     const dir = await project({ ".env": `KEY=${FAKE_GHP}\n` });
     const r = await scan(dir);

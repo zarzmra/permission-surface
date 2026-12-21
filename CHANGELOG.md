@@ -11,8 +11,22 @@ All notable changes to this project will be documented in this file.
   terminal and JSON (`complete`/`skipped`), forcing exit code 1.
 - `.claude.json` recognition (including nested per-project servers) and JSONC
   parsing for VS Code/OpenCode configs.
+- Coverage thresholds (lines 90, branches 85, functions 90) enforced by
+  `pnpm coverage`, and a CI matrix (Ubuntu/macOS/Windows, Node 24,
+  `permissions: contents: read`) running install, check, and coverage.
 
 ### Fixed
+
+- `.gitignore` now follows Git semantics exactly: patterns without a slash
+  match at any level, patterns with a slash are relative to the `.gitignore`
+  directory, `dir/` matches directories and their descendants, `*`/`?`/`**`
+  and character classes behave as in Git, negations re-include (with Git's
+  parent-directory rule), and nested `.gitignore` files apply relative to
+  their directory. A sensitive/configuration file hidden by `.gitignore`,
+  including inside a gitignored directory, is listed as not audited with
+  `complete: false`; an uninterpretable rule is not applied and also makes
+  the analysis explicitly incomplete. See `docs/GITIGNORE.md`.
+- `deno eval` inline-code execution is now detected (AG003).
 
 - Installed bin invoked through its symlink now runs (was a silent no-op
   exiting 0); Commander usage errors exit 2.

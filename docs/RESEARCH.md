@@ -27,8 +27,9 @@ working title.
   (shell execution grants, broad filesystem paths, destructive pre-approvals,
   remote origins, wildcard network, escaping symlinks/paths, sensitive-file
   references, missing remote auth) across Claude/Cursor/VS Code/OpenCode shapes.
-- Safe local scanning: read-only, ignored directories, minimal `.gitignore`
-  support, size/depth limits, symlink-escape refusal, sensitive files
+- Safe local scanning: read-only, ignored directories, Git-faithful
+  `.gitignore` support (root and nested), size/depth limits,
+  symlink-escape refusal, sensitive files
   (`.env`, keys) reported by name without reading contents.
 - One report: stable rule ids AG001–AG010, severity filtering, dedupe,
   provenance (`source: secretlint` vs `permission-surface`), terminal + JSON, exit codes.
@@ -50,5 +51,6 @@ peer range <6.1.0), `vitest@5.1.2`, `@vitest/coverage-v8@5.1.2`,
 `prettier@3.10.3`, `@types/node@26.6.12`.
 Discarded: Gitleaks as a bundled dependency (Go binary; auto-downloading
 binaries would violate the no-surprise-install rule), custom secret regexes
-(duplicates Secretlint), `ignore` npm package (minimal gitignore subset is
-documented instead).
+(duplicates Secretlint), `ignore` npm package (Git-faithful gitignore semantics
+are implemented and documented in `docs/GITIGNORE.md` instead, including
+explicit incomplete analysis for uninterpretable rules).

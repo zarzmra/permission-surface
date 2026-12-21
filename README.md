@@ -34,12 +34,14 @@ reported as stable rules AG001–AG010 with remediation.
 - Read-only: never modifies files, never executes configured commands, never
   connects to servers, no telemetry, nothing transmitted.
 - Ignores `node_modules`, `.git`, `dist`, `build`, `coverage`, `.next`, `.turbo`,
-  plus a documented subset of `.gitignore`; size and depth limits apply.
+  plus `.gitignore` with faithful Git semantics (root and nested files;
+  see `docs/GITIGNORE.md`); size and depth limits apply.
 - Terminal/JSON output, `--severity` display filter, `--no-secrets`, `explain <id>`.
 - Incomplete analysis is explicit, never a silent clean: oversized files,
-  over-depth directories, gitignored sensitive/config files, symlinks, and
-  unparseable configs are listed under "Not audited" (terminal and JSON
-  `skipped`, with `complete: false`) and force exit code 1.
+  over-depth directories, gitignored sensitive/config files (including
+  inside gitignored directories), uninterpretable `.gitignore` rules,
+  symlinks, and unparseable configs are listed under "Not audited" (terminal
+  and JSON `skipped`, with `complete: false`) and force exit code 1.
 - Evidence redaction covers generic secret-shaped values hiding in server
   names, tool names, path segments, host labels, and file names.
 
@@ -111,7 +113,7 @@ Summary
 ## Configuration
 
 No configuration file of its own; it audits yours. Rules are documented in
-`docs/RULES.md`.
+`docs/RULES.md`; `.gitignore` semantics in `docs/GITIGNORE.md`.
 
 ## Security
 
@@ -120,12 +122,23 @@ name without reading their contents.
 
 ## Supported environments
 
-Node.js 24+ on Linux (verified). macOS/Windows not yet verified on real machines.
+Node.js 24+. Verified on Linux. CI is configured to run the full check and
+coverage suite on `ubuntu-latest`, `macos-latest`, and `windows-latest` with
+Node 24; macOS and Windows are not yet verified until that matrix has run.
+On Windows, file-symlink creation needs a privilege the test process may not
+hold, so the symlink-specific tests are skipped there with the reason stated
+in the test; the directory-symlink case runs through a junction and the CLI
+exit codes run through `node dist/cli.js`, the entrypoint the npm `.cmd`
+shim launches.
 
 ## Limitations
 
 - Not a certified security product; it cannot detect every vulnerability.
-- `.gitignore` support is a subset (no negations, no nested ignore files).
+- `.gitignore`: root and nested working-tree files with Git semantics
+  (negations included, with Git's parent-directory re-inclusion rule); the
+  global gitignore and `.git/info/exclude` are not read. A rule that cannot
+  be interpreted reliably is not applied and makes the analysis explicitly
+  incomplete. Exact semantics: `docs/GITIGNORE.md`.
 - JSONC is parsed by stripping comments/trailing commas; a config that still
   cannot be parsed raises AG010 and is listed as not audited (exit 1).
 - Ordinary gitignored files and ignored directories (`node_modules`, `dist`,

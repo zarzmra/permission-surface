@@ -316,34 +316,385 @@ function stripJsonc(text: string): string {
   return result;
 }
 
-/** Minimal .gitignore support: blank lines, comments, dir/ and * globs, root-relative names. */
-export function parseGitignore(text: string): ((rel: string, isDir: boolean) => boolean)[] {
-  const matchers: ((rel: string, isDir: boolean) => boolean)[] = [];
-  for (const rawLine of text.split("\n")) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#") || line.startsWith("!")) continue;
-    const dirOnly = line.endsWith("/");
-    const pattern = line.replace(/^\//, "").replace(/\/$/, "");
-    const regex = new RegExp(
-      "^" +
-        pattern
-          .split("*")
-          .map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
-          .join("[^/]*") +
-        "(/.*)?$",
-    );
-    matchers.push((rel, isDir) => {
-      if (dirOnly && !isDir && !rel.includes("/")) return false;
-      return regex.test(rel) || regex.test(path.posix.basename(rel));
-    });
+/**
+ * .gitignore support with faithful Git semantics (gitignore(5)) for the
+ * working-tree `.gitignore` files in the scanned root and its subdirectories:
+ *
+ * - Blank lines match nothing; a line starting with `#` is a comment
+ *   (`\#` is a literal `#`). Trailing spaces are stripped unless escaped
+ *   with a backslash; leading spaces are literal. CRLF line endings are
+ *   accepted.
+ * - A leading `!` negates the pattern (`\!` is a literal `!`); the last
+ *   matching pattern decides.
+ * - A trailing `/` matches directories only (and therefore everything under
+ *   a matched directory).
+ * - A pattern with no slash (other than the trailing directory slash)
+ *   matches the basename at any level below the `.gitignore` directory.
+ * - A pattern with a slash at the beginning or in the middle is relative to
+ *   the directory containing the `.gitignore` file.
+ * - `*` matches anything except `/`, `?` matches one character except `/`,
+ *   and `[...]` is a character class (ranges, `[!...]`/`[^...]` negation,
+ *   and POSIX classes such as `[[:alpha:]]`) that never matches `/`.
+ * - A double-star as a whole path segment crosses directories: leading,
+ *   it matches in all directories; trailing, it matches everything inside
+ *   the preceding directory (but not that directory itself); in the
+ *   middle, it matches zero or more directories. Consecutive asterisks
+ *   inside a segment are ordinary single-star wildcards, as in Git.
+ * - A backslash escapes the next character literally.
+ * - Git's re-inclusion rule: it is not possible to re-include a file if a
+ *   parent directory of that file is excluded. Negations can re-include a
+ *   file only when no ancestor directory is itself excluded (for example
+ *   'config/*' plus '!config/keep.json' works, while 'config/' plus
+ *   '!config/keep.json' does not).
+ * - Patterns in a subdirectory `.gitignore` apply relative to that
+ *   subdirectory and override patterns from shallower files. The global
+ *   gitignore and `.git/info/exclude` are not read (not applying them only
+ *   ever audits more, never less).
+ *
+ * A rule that cannot be interpreted reliably (unterminated or invalid
+ * character class, unknown POSIX class, trailing backslash, escaped slash,
+ * empty pattern or negation, empty/`.`/`..` path segment, NUL byte) is NOT
+ * applied and is reported in `unsupported`; the walker turns that into an
+ * explicit incomplete-analysis entry instead of a silent clean.
+ */
+export interface GitignoreUnsupportedRule {
+  /** 1-based line number in the .gitignore file. */
+  line: number;
+  /** Why the rule could not be interpreted (never contains the raw rule). */
+  reason: string;
+}
+export interface CompiledGitignore {
+  /**
+   * True when `rel` (POSIX path relative to the .gitignore directory) is
+   * ignored, including Git's parent-directory exclusion rule.
+   */
+  isIgnored: (rel: string, isDir: boolean) => boolean;
+  /**
+   * Last-matching-pattern decision for exactly this path (no ancestor
+   * logic): true = ignored, false = re-included by a negation, undefined =
+   * no pattern matches.
+   */
+  decision: (rel: string, isDir: boolean) => boolean | undefined;
+  unsupported: GitignoreUnsupportedRule[];
+}
+
+interface GitignoreRule {
+  negated: boolean;
+  dirOnly: boolean;
+  anchored: boolean;
+  regex: RegExp;
+}
+
+const POSIX_CLASSES: Record<string, string> = {
+  alnum: "A-Za-z0-9",
+  alpha: "A-Za-z",
+  blank: " \\t",
+  cntrl: "\\x00-\\x1f\\x7f",
+  digit: "0-9",
+  graph: "!-~",
+  lower: "a-z",
+  print: " -~",
+  punct: "!-/:-@\\[-`{-~",
+  space: "\\s",
+  upper: "A-Z",
+  xdigit: "A-Fa-f0-9",
+};
+
+function escapeRegexChar(ch: string): string {
+  return /[.+^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
+}
+
+/** Compile one `[...]` class starting at `start`; returns regex + next index. */
+function compileClass(segment: string, start: number): { regex: string; next: number } {
+  let i = start + 1;
+  let negated = false;
+  if (segment[i] === "!" || segment[i] === "^") {
+    negated = true;
+    i++;
   }
-  return matchers;
+  let content = "";
+  if (segment[i] === "]") {
+    content += "\\]";
+    i++;
+  }
+  let closed = false;
+  while (i < segment.length) {
+    const ch = segment[i] as string;
+    if (ch === "]") {
+      closed = true;
+      i++;
+      break;
+    }
+    if (ch === "/") throw new Error("slash inside character class");
+    if (ch === "[" && segment[i + 1] === ":") {
+      const end = segment.indexOf(":]", i + 2);
+      if (end === -1) throw new Error("unterminated POSIX character class");
+      const name = segment.slice(i + 2, end);
+      if (name.startsWith("^")) throw new Error("negated POSIX character class");
+      const ranges = POSIX_CLASSES[name];
+      if (ranges === undefined) throw new Error("unknown POSIX character class");
+      content += ranges;
+      i = end + 2;
+      continue;
+    }
+    if (ch === "\\") {
+      const next = segment[i + 1];
+      if (next === undefined) throw new Error("trailing backslash");
+      content += next === "-" ? "\\-" : escapeRegexChar(next).replace(/^\^/, "\\^");
+      i += 2;
+      continue;
+    }
+    content += ch === "^" ? "\\^" : ch;
+    i++;
+  }
+  if (!closed) throw new Error("unterminated character class");
+  if (content === "") throw new Error("empty character class");
+  const regex = `(?![/])[${negated ? "^" : ""}${content}]`;
+  try {
+    new RegExp(regex);
+  } catch {
+    throw new Error("invalid character class or range");
+  }
+  return { regex, next: i };
+}
+
+/** Compile one path segment (no `/`) to a regex fragment. */
+function compileSegment(segment: string): string {
+  let out = "";
+  let i = 0;
+  while (i < segment.length) {
+    const ch = segment[i] as string;
+    if (ch === "*") {
+      out += "[^/]*";
+      i++;
+    } else if (ch === "?") {
+      out += "[^/]";
+      i++;
+    } else if (ch === "[") {
+      const compiled = compileClass(segment, i);
+      out += compiled.regex;
+      i = compiled.next;
+    } else if (ch === "\\") {
+      const next = segment[i + 1];
+      if (next === undefined) throw new Error("trailing backslash");
+      out += escapeRegexChar(next);
+      i += 2;
+    } else {
+      out += escapeRegexChar(ch);
+      i++;
+    }
+  }
+  return out;
+}
+
+/** Compile an anchored pattern (segments joined by `/`) to a full regex. */
+function compileAnchored(pattern: string): RegExp {
+  const segments = pattern.split("/");
+  for (const segment of segments) {
+    if (segment === "") throw new Error("empty path segment");
+    if (segment === "." || segment === "..") throw new Error("dot path segment");
+  }
+  let out = "^";
+  let needSlash = false;
+  let i = 0;
+  while (i < segments.length) {
+    const segment = segments[i] as string;
+    if (segment === "**") {
+      // Consume a run of consecutive ** segments as one.
+      let j = i;
+      while (j < segments.length && segments[j] === "**") j++;
+      if (j === segments.length) {
+        // Trailing /** : everything inside, but not the directory itself.
+        // A lone ** (i === 0) matches everything.
+        out += i === 0 ? ".*" : "/.+";
+      } else if (i === 0) {
+        out += "(?:[^/]+/)*"; // leading **/ : zero or more directories
+      } else {
+        out += "/(?:[^/]+/)*"; // /**/ : zero or more directories
+      }
+      needSlash = false;
+      i = j;
+      continue;
+    }
+    if (needSlash) out += "/";
+    out += compileSegment(segment);
+    needSlash = true;
+    i++;
+  }
+  return new RegExp(`${out}$`);
+}
+
+function compileRule(rawPattern: string): GitignoreRule {
+  if (rawPattern.includes("\0")) throw new Error("NUL byte in pattern");
+  if (rawPattern.includes("\\/")) throw new Error("escaped slash in pattern");
+  let negated = false;
+  let pattern = rawPattern;
+  if (pattern.startsWith("!")) {
+    negated = true;
+    pattern = pattern.slice(1);
+    if (pattern === "") throw new Error("negation without a pattern");
+  }
+  let dirOnly = false;
+  if (pattern.endsWith("/")) {
+    dirOnly = true;
+    pattern = pattern.slice(0, -1);
+    if (pattern === "") throw new Error("empty pattern");
+  }
+  const anchored = pattern.includes("/");
+  if (pattern.startsWith("/")) pattern = pattern.slice(1);
+  if (pattern === "") throw new Error("empty pattern");
+  const regex = anchored ? compileAnchored(pattern) : new RegExp(`^${compileSegment(pattern)}$`);
+  return { negated, dirOnly, anchored, regex };
+}
+
+/** Strip trailing spaces that are not backslash-escaped (Git rule). */
+function stripTrailingSpaces(line: string): string {
+  let end = line.length;
+  while (end > 0 && line[end - 1] === " ") {
+    let backslashes = 0;
+    let k = end - 2;
+    while (k >= 0 && line[k] === "\\") {
+      backslashes++;
+      k--;
+    }
+    if (backslashes % 2 === 1) break; // escaped space: literal, keep it
+    end--;
+  }
+  return line.slice(0, end);
+}
+
+export function compileGitignore(text: string): CompiledGitignore {
+  const rules: GitignoreRule[] = [];
+  const unsupported: GitignoreUnsupportedRule[] = [];
+  const lines = text.split("\n");
+  for (let index = 0; index < lines.length; index++) {
+    let line = lines[index] as string;
+    if (line.endsWith("\r")) line = line.slice(0, -1);
+    if (line.startsWith("#")) continue;
+    line = stripTrailingSpaces(line);
+    if (line === "") continue;
+    try {
+      rules.push(compileRule(line));
+    } catch (err) {
+      unsupported.push({
+        line: index + 1,
+        reason: err instanceof Error ? err.message : "unparseable rule",
+      });
+    }
+  }
+  const decision = (rel: string, isDir: boolean): boolean | undefined => {
+    const clean = rel.replace(/^\.\//, "").replace(/\/$/, "");
+    if (clean === "") return undefined;
+    let result: boolean | undefined;
+    for (const rule of rules) {
+      if (rule.dirOnly && !isDir) continue;
+      const target = rule.anchored ? clean : path.posix.basename(clean);
+      if (rule.regex.test(target)) result = !rule.negated;
+    }
+    return result;
+  };
+  const isIgnored = (rel: string, isDir: boolean): boolean => {
+    const clean = rel.replace(/^\.\//, "").replace(/\/$/, "");
+    if (clean === "") return false;
+    const parts = clean.split("/");
+    // Git: a file cannot be re-included if a parent directory is excluded.
+    for (let i = 1; i < parts.length; i++) {
+      if (decision(parts.slice(0, i).join("/"), true) === true) return true;
+    }
+    return decision(clean, isDir) === true;
+  };
+  return { isIgnored, decision, unsupported };
+}
+
+/**
+ * Compatibility wrapper: returns a single combined matcher (negation order
+ * and the parent-directory rule included). Use `compileGitignore` when the
+ * list of unsupported rules matters — the scanner does, so an uninterpretable
+ * rule becomes explicit incomplete analysis rather than a silent clean.
+ */
+export function parseGitignore(text: string): ((rel: string, isDir: boolean) => boolean)[] {
+  return [compileGitignore(text).isIgnored];
 }
 
 interface WalkedFile {
   abs: string;
   rel: string;
 }
+
+interface IgnoreSet {
+  /** POSIX directory (relative to the scanned root) holding the .gitignore. */
+  base: string;
+  compiled: CompiledGitignore;
+}
+
+/**
+ * Load one directory's .gitignore. Unsupported rules and unreadable files
+ * become explicit not-audited entries: a rule we cannot interpret must
+ * never turn into a silent clean. A symlinked .gitignore is not read here;
+ * the symlink entry itself is reported by the walker.
+ */
+async function loadGitignore(
+  dirAbs: string,
+  relDir: string,
+  skipped: SkippedEntry[],
+): Promise<IgnoreSet | undefined> {
+  const abs = path.join(dirAbs, ".gitignore");
+  const rel = relDir ? `${relDir}/.gitignore` : ".gitignore";
+  let st;
+  try {
+    st = await lstat(abs);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    skipped.push(skippedEntry(rel, ".gitignore could not be stat'ed; its rules were not applied"));
+    return undefined;
+  }
+  if (st.isSymbolicLink()) return undefined;
+  if (!st.isFile()) {
+    skipped.push(skippedEntry(rel, ".gitignore is not a regular file; its rules were not applied"));
+    return undefined;
+  }
+  let text: string;
+  try {
+    text = await readFile(abs, "utf8");
+  } catch {
+    skipped.push(skippedEntry(rel, ".gitignore could not be read; its rules were not applied"));
+    return undefined;
+  }
+  const compiled = compileGitignore(text);
+  for (const rule of compiled.unsupported) {
+    skipped.push(
+      skippedEntry(
+        rel,
+        `unsupported .gitignore rule at line ${rule.line} (${rule.reason}); rule not applied, analysis incomplete`,
+      ),
+    );
+  }
+  return { base: relDir, compiled };
+}
+
+/** Last-matching-pattern decision across ignore files, shallow to deep. */
+function decisionWithSets(sets: IgnoreSet[], rel: string, isDir: boolean): boolean | undefined {
+  let result: boolean | undefined;
+  for (const set of sets) {
+    let relToBase: string | undefined;
+    if (set.base === "") relToBase = rel;
+    else if (rel.startsWith(`${set.base}/`)) relToBase = rel.slice(set.base.length + 1);
+    if (relToBase === undefined || relToBase === "") continue;
+    const decision = set.compiled.decision(relToBase, isDir);
+    if (decision !== undefined) result = decision;
+  }
+  return result;
+}
+
+/** Ignored check across ignore files, including the parent-directory rule. */
+function isIgnoredWithSets(sets: IgnoreSet[], rel: string, isDir: boolean): boolean {
+  const parts = rel.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    if (decisionWithSets(sets, parts.slice(0, i).join("/"), true) === true) return true;
+  }
+  return decisionWithSets(sets, rel, isDir) === true;
+}
+
 async function walk(
   root: string,
   maxDepth: number,
@@ -351,13 +702,13 @@ async function walk(
   skipped: SkippedEntry[],
 ): Promise<WalkedFile[]> {
   const files: WalkedFile[] = [];
-  let ignore: ((rel: string, isDir: boolean) => boolean)[] = [];
-  try {
-    ignore = parseGitignore(await readFile(path.join(root, ".gitignore"), "utf8"));
-  } catch {
-    // no .gitignore
-  }
-  const visit = async (dir: string, depth: number, relDir: string): Promise<void> => {
+  const visit = async (
+    dir: string,
+    depth: number,
+    relDir: string,
+    sets: IgnoreSet[],
+    ignoredAncestor: boolean,
+  ): Promise<void> => {
     let entries;
     try {
       entries = await readdir(dir, { withFileTypes: true });
@@ -375,6 +726,14 @@ async function walk(
         );
       }
       return;
+    }
+    // Inside an excluded directory Git reads no nested .gitignore and no
+    // negation can re-include anything; we still descend, but only to
+    // report sensitive/configuration files as not audited (below).
+    let activeSets = sets;
+    if (!ignoredAncestor) {
+      const loaded = await loadGitignore(dir, relDir, skipped);
+      if (loaded) activeSets = [...sets, loaded];
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
@@ -410,25 +769,38 @@ async function walk(
       }
       if (entry.isDirectory()) {
         if (IGNORED_DIRS.has(entry.name)) continue;
-        if (ignore.some((m) => m(rel, true))) continue;
-        await visit(abs, depth + 1, rel);
+        const ignored = ignoredAncestor || isIgnoredWithSets(activeSets, rel, true);
+        await visit(abs, depth + 1, rel, activeSets, ignored);
       } else if (entry.isFile()) {
-        if (ignore.some((m) => m(rel, false))) {
-          // Ordinary gitignored files are out of scope by design, but a
-          // gitignored sensitive/config file must never be a silent clean:
-          // the agent can still read it even though git cannot see it.
+        if (ignoredAncestor) {
+          // Ordinary files under a gitignored directory are out of scope,
+          // but a sensitive/configuration file there must never disappear
+          // from the audit: the agent can still read it even though git
+          // cannot see it.
+          if (isSensitiveFile(rel) || isConfigFile(rel)) {
+            skipped.push(
+              skippedEntry(
+                rel,
+                "sensitive/configuration file inside a gitignored directory; not audited",
+              ),
+            );
+          }
+          continue;
+        }
+        if (isIgnoredWithSets(activeSets, rel, false)) {
+          // Same rule for a directly gitignored sensitive/config file.
           if (isSensitiveFile(rel) || isConfigFile(rel)) {
             skipped.push(skippedEntry(rel, "gitignored sensitive/configuration file; not audited"));
           }
           continue;
         }
         files.push({ abs, rel });
-      } else {
+      } else if (!ignoredAncestor || isSensitiveFile(rel) || isConfigFile(rel)) {
         skipped.push(skippedEntry(rel, "unsupported file type; not audited"));
       }
     }
   };
-  await visit(root, 0, "");
+  await visit(root, 0, "", [], false);
   return files;
 }
 
@@ -830,7 +1202,11 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
       );
     const interpreterInline =
       INTERPRETERS.has(base) &&
-      args.some((a) => ["-c", "-e", "--eval", "-r"].includes(a.toLowerCase()));
+      args.some(
+        (a) =>
+          ["-c", "-e", "--eval", "-r"].includes(a.toLowerCase()) ||
+          (base === "deno" && a.toLowerCase() === "eval"),
+      );
     if (shellInline || interpreterInline || (command && /[;&|`]|\$\(/.test(command))) {
       findings.push(
         finding(
