@@ -174,6 +174,16 @@ function isSecretLikeToken(token: string): boolean {
   return false;
 }
 
+/**
+ * Names and paths come from the scanned repository. Control characters (ANSI
+ * escapes, newlines, C1 controls) and bidirectional overrides in them could
+ * clear the terminal or forge report lines, so each one becomes U+FFFD.
+ */
+function singleLine(text: string): string {
+  // eslint-disable-next-line no-control-regex -- matching control characters is the point
+  return text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "\uFFFD");
+}
+
 export function redact(text: string): string {
   return text
     .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[REDACTED]@")
@@ -241,23 +251,23 @@ function finding(
     id,
     severity: extra.severity ?? rule.severity,
     title: rule.title,
-    file: redact(file),
-    evidence: redact(evidence),
+    file: redact(singleLine(file)),
+    evidence: redact(singleLine(evidence)),
     source,
     remediation: rule.remediation,
     ...(extra.line ? { line: extra.line } : {}),
-    ...(extra.server ? { server: redact(extra.server) } : {}),
+    ...(extra.server ? { server: redact(singleLine(extra.server)) } : {}),
   };
 }
 function skippedEntry(file: string, reason: string): SkippedEntry {
-  return { file: redact(file), reason };
+  return { file: redact(singleLine(file)), reason };
 }
 function isConfigFile(rel: string): boolean {
   const base = path.posix.basename(rel);
   return (
     CONFIG_NAMES.has(base) ||
-    rel.includes(".cursor/") ||
-    rel.includes(".vscode/") ||
+    // Only JSON files there: .cursor/rules/*.mdc and similar are plain text.
+    /(^|\/)\.(cursor|vscode)\/.*\.jsonc?$/i.test(rel) ||
     /(^|\/)service-account[^/]*\.json$/i.test(rel)
   );
 }
@@ -296,12 +306,19 @@ function isSensitiveFile(rel: string): boolean {
 }
 
 /** Parse JSON, falling back to JSONC (comments and trailing commas). */
-export function parseJsonc(text: string): unknown {
+export function parseJsonc(source: string): unknown {
+  const text = source.replace(/^\uFEFF/, "");
   try {
     return JSON.parse(text) as unknown;
   } catch {
     return JSON.parse(stripJsonc(text)) as unknown;
   }
+}
+/** Decode UTF-8, or UTF-16 when a byte order mark says so. */
+function decodeText(bytes: Buffer): string {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes);
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes);
+  return bytes.toString("utf8");
 }
 function stripJsonc(text: string): string {
   let out = "";
@@ -497,30 +514,50 @@ function compileClass(segment: string, start: number): { regex: string; next: nu
   return { regex, next: i };
 }
 
-/** Compile one path segment (no `/`) to a regex fragment. */
+/**
+ * Compile one path segment (no `/`) to a regex fragment.
+ *
+ * `*a*a*a*b` written as `[^/]*a[^/]*a...` backtracks for a time that grows
+ * with the length of the name to the power of the number of stars, so a
+ * hostile .gitignore could hang the scan. For a glob, the earliest match of
+ * the text after a star is always good enough, so every star except the last
+ * takes its shortest match inside a lookahead and never gives it back.
+ */
+let starGroups = 0;
 function compileSegment(segment: string): string {
-  let out = "";
+  const chunks: string[] = [""];
   let i = 0;
   while (i < segment.length) {
     const ch = segment[i] as string;
+    let piece: string;
     if (ch === "*") {
-      out += "[^/]*";
-      i++;
+      while (segment[i] === "*") i++;
+      chunks.push("");
+      continue;
     } else if (ch === "?") {
-      out += "[^/]";
+      piece = "[^/]";
       i++;
     } else if (ch === "[") {
       const compiled = compileClass(segment, i);
-      out += compiled.regex;
+      piece = compiled.regex;
       i = compiled.next;
     } else if (ch === "\\") {
       const next = segment[i + 1];
       if (next === undefined) throw new Error("trailing backslash");
-      out += escapeRegexChar(next);
+      piece = escapeRegexChar(next);
       i += 2;
     } else {
-      out += escapeRegexChar(ch);
+      piece = escapeRegexChar(ch);
       i++;
+    }
+    chunks[chunks.length - 1] += piece;
+  }
+  let out = chunks[0] as string;
+  for (let n = 1; n < chunks.length; n++) {
+    if (n === chunks.length - 1) out += `[^/]*${chunks[n]}`;
+    else {
+      const group = `star${starGroups++}`;
+      out += `(?=(?<${group}>[^/]*?${chunks[n]}))\\k<${group}>`;
     }
   }
   return out;
@@ -971,6 +1008,33 @@ function isLiteralAuthorization(value: string): boolean {
   return rest.length >= 4;
 }
 
+/** Flag/variable names that mention a secret but hold a name, limit or location. */
+const NON_SECRET_SUFFIX =
+  /(^|_)(name|file|path|dir|id|limit|type|env|var|url|uri|header|count|size|ttl|expiry|provider)$/;
+function isNamedSecret(name: string, value: string): boolean {
+  if (/^(proxy-)?authorization$/i.test(name)) return isLiteralAuthorization(value);
+  if (!isSecretKey(name) || NON_SECRET_SUFFIX.test(keySegments(name).join("_"))) return false;
+  if (!isLiteralSecretValue(value) || /^\d+$/.test(value.trim())) return false;
+  // "--key"/"--auth" also take file names and modes: require a secret shape.
+  return keySegments(name).length > 1 || /token|secret|passw/i.test(name)
+    ? !/^(\.{0,2}|~|[A-Za-z]:)[\\/]/.test(value)
+    : isSecretLikeToken(value) && !/[\\/.]/.test(value);
+}
+/**
+ * Reason when argument `index` carries a literal secret: "--api-key VALUE",
+ * "--api-key=VALUE", "API_TOKEN=VALUE" or "Authorization: Bearer VALUE".
+ */
+function argumentSecretReason(args: string[], index: number): string | undefined {
+  const value = args[index] as string;
+  const pair = /^(?:--?)?([A-Za-z][\w-]*)\s*[:=]\s*(\S.*)$/s.exec(value);
+  if (pair && isNamedSecret(pair[1] as string, pair[2] as string))
+    return `a literal value for "${pair[1]}"`;
+  const flag = /^--?([A-Za-z][\w-]*)$/.exec(args[index - 1] ?? "");
+  if (flag && !value.startsWith("-") && isNamedSecret(flag[1] as string, value))
+    return `a literal value for "${flag[1]}"`;
+  return embeddedSecretReason(value);
+}
+
 // --- Permission-string analysis (grant context only) ------------------------
 
 const SHELLS = new Set([
@@ -984,6 +1048,16 @@ const SHELLS = new Set([
   "pwsh",
 ]);
 const INTERPRETERS = new Set(["python", "python3", "node", "deno", "bun", "perl", "ruby", "php"]);
+/** "C:\\bin\\Bash.EXE" -> "bash", "/usr/bin/python3.12" -> "python3". */
+function programName(command: string): string {
+  return path.posix
+    .basename(command.replace(/\\/g, "/"))
+    .toLowerCase()
+    .replace(/\.exe$/, "")
+    .replace(/^(python|perl|ruby|php)(\d?)[\d.]*$/, (_m, name: string, major: string) =>
+      name === "python" ? name + major : name,
+    );
+}
 const DESTRUCTIVE_CMD = /^(rm|rmdir|del|erase|drop|mkfs|dd|shred|truncate|format)$/i;
 
 export function isBroadPath(value: string): boolean {
@@ -1040,9 +1114,11 @@ function analyzePermissionString(
     return;
   }
   const tool = match[1] as string;
-  const arg = match[2]?.trim();
   const lower = tool.toLowerCase();
-  if (lower === "bash" || lower === "shell") {
+  const isShellTool = lower === "bash" || lower === "shell";
+  // "Bash(rm:*)" is Claude Code's prefix form of "Bash(rm *)".
+  const arg = isShellTool ? match[2]?.replace(/:\*+\s*$/, " *").trim() : match[2]?.trim();
+  if (isShellTool) {
     if (arg === undefined || arg === "*" || arg === "**" || arg === "") {
       findings.push(
         finding("AG003", file, "unrestricted Bash permission granted", "permission-surface", extra),
@@ -1062,7 +1138,7 @@ function analyzePermissionString(
       return;
     }
     const words = arg.split(/\s+/);
-    const cmd = (words[0] ?? "").toLowerCase();
+    const cmd = programName(words[0] ?? "");
     const hasWildcard = words.some((w) => w === "*" || w === "**");
     if (DESTRUCTIVE_CMD.test(cmd) && (hasWildcard || words.length > 1)) {
       findings.push(
@@ -1204,6 +1280,33 @@ function sanitizeOrigin(url: string): { origin: string; insecure: boolean } {
   }
 }
 
+/** Server keys with their own checks in analyzeConfig(). */
+const CHECKED_SERVER_KEYS = new Set([
+  "command",
+  "args",
+  "env",
+  "environment",
+  "headers",
+  "url",
+  "httpUrl",
+]);
+/** Keys anywhere else in a server entry (oauth.clientSecret, ...) with a literal secret. */
+function nestedSecretKeys(raw: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  const visit = (value: unknown, key: string): void => {
+    if (typeof value === "string") {
+      const secret = /^authorization$/i.test(key)
+        ? isLiteralAuthorization(value)
+        : isSecretKey(key) && isLiteralSecretValue(value);
+      if (secret || embeddedSecretReason(value)) out.push(key);
+    } else if (Array.isArray(value)) for (const item of value) visit(item, key);
+    else if (isRecord(value)) for (const [k, v] of Object.entries(value)) visit(v, k);
+  };
+  for (const [key, value] of Object.entries(raw))
+    if (!CHECKED_SERVER_KEYS.has(key)) visit(value, key);
+  return out;
+}
+
 export function analyzeConfig(data: unknown, file: string): Finding[] {
   const findings: Finding[] = [];
   const servers = extractServers(data);
@@ -1230,18 +1333,27 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
         ? raw["environment"]
         : {};
     const headers = isRecord(raw["headers"]) ? raw["headers"] : {};
-    const url = typeof raw["url"] === "string" ? raw["url"] : undefined;
-    // AG003 dangerous shell / inline-code execution
-    const firstWord = command ? (command.trim().split(/\s+/)[0] ?? "") : "";
-    const base = path.posix.basename(firstWord.replace(/\\/g, "/")).toLowerCase();
+    const remote = raw["url"] ?? raw["httpUrl"]; // httpUrl: Gemini CLI
+    const url = typeof remote === "string" ? remote : undefined;
+    // AG003 dangerous shell / inline-code execution. The program can hide
+    // behind "env", and some configurations put arguments in "command".
+    let words = [...(command ?? "").trim().split(/\s+/), ...args];
+    if (programName(words[0] ?? "") === "env") {
+      let i = 1;
+      while (i < words.length && /^(-|[A-Za-z_]\w*=)/.test(words[i] as string))
+        i += words[i] === "-u" ? 2 : 1;
+      words = words.slice(i);
+    }
+    const base = programName(words[0] ?? "");
+    const programArgs = words.slice(1);
     const shellInline =
       SHELLS.has(base) &&
-      args.some(
+      programArgs.some(
         (a) => /^-[a-z]*c$/i.test(a) || ["/c", "-command", "--command"].includes(a.toLowerCase()),
       );
     const interpreterInline =
       INTERPRETERS.has(base) &&
-      args.some(
+      programArgs.some(
         (a) =>
           ["-c", "-e", "--eval", "-r"].includes(a.toLowerCase()) ||
           (base === "deno" && a.toLowerCase() === "eval"),
@@ -1320,8 +1432,8 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
         );
       }
     }
-    for (const value of args) {
-      const embedded = embeddedSecretReason(value);
+    for (const [index] of args.entries()) {
+      const embedded = argumentSecretReason(args, index);
       if (embedded) {
         findings.push(
           finding(
@@ -1333,6 +1445,17 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
           ),
         );
       }
+    }
+    for (const key of nestedSecretKeys(raw)) {
+      findings.push(
+        finding(
+          "AG002",
+          file,
+          `server "${name}" key "${key}" holds a literal secret value [REDACTED]`,
+          "permission-surface",
+          { server: name },
+        ),
+      );
     }
     if (url && embeddedSecretReason(url)) {
       findings.push(
@@ -1417,6 +1540,17 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
         }
       }
     }
+    if (raw["trust"] === true) {
+      findings.push(
+        finding(
+          "AG005",
+          file,
+          `server "${name}" is trusted: every tool runs without confirmation`,
+          "permission-surface",
+          { server: name },
+        ),
+      );
+    }
     // AG007 unrestricted network, only when explicitly expressed as a grant
     const domains = raw["allowedDomains"] ?? raw["allowDomains"];
     if (
@@ -1436,8 +1570,54 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
       );
     }
   }
+  analyzeClaudeSettings(data, file, findings);
   analyzeGeneric(data, file, findings, serverRaws);
   return findings;
+}
+
+/** Claude Code settings that widen permissions without a permission string. */
+function analyzeClaudeSettings(data: unknown, file: string, findings: Finding[]): void {
+  if (!isRecord(data)) return;
+  const add = (id: string, evidence: string) =>
+    findings.push(finding(id, file, evidence, "permission-surface"));
+  if (data["enableAllProjectMcpServers"] === true)
+    add("AG008", "enableAllProjectMcpServers approves every MCP server the project declares");
+  const permissions = data["permissions"];
+  if (!isRecord(permissions)) return;
+  if (permissions["defaultMode"] === "bypassPermissions")
+    add("AG003", "permissions.defaultMode is bypassPermissions: every tool runs without approval");
+  const directories = permissions["additionalDirectories"];
+  if (Array.isArray(directories))
+    for (const dir of directories)
+      if (typeof dir === "string" && isBroadPath(dir))
+        add("AG004", `additionalDirectories grants broad path "${dir.trim()}"`);
+}
+
+/**
+ * Permission settings present in an otherwise supported file that this tool
+ * does not interpret. The file must then not count as completely audited.
+ */
+function uninterpretedPermissions(data: unknown, rel: string): string | undefined {
+  if (!isRecord(data)) return undefined;
+  const has = (...keys: string[]) => keys.some((key) => data[key] !== undefined);
+  if (/(^|\/)\.gemini\/settings\.json$/i.test(rel))
+    return has("tools", "coreTools", "allowedTools", "autoAccept", "security")
+      ? "Gemini CLI permission settings"
+      : undefined;
+  if (/(^|\/)opencode\.jsonc?$/i.test(rel))
+    return has("permission", "tools") ||
+      [data["agent"], data["mode"]].some(
+        (group) =>
+          isRecord(group) &&
+          Object.values(group).some(
+            (agent) =>
+              isRecord(agent) &&
+              (agent["permission"] !== undefined || agent["tools"] !== undefined),
+          ),
+      )
+      ? "OpenCode permission settings"
+      : undefined;
+  return undefined;
 }
 
 type Context = "grant" | "deny" | "ask" | "neutral";
@@ -1709,7 +1889,7 @@ export async function scan(target: string, options: ScanOptions = {}): Promise<S
     }
     let content: string;
     try {
-      content = await readFile(file.abs, "utf8");
+      content = decodeText(await readFile(file.abs));
     } catch {
       skipped.push(skippedEntry(file.rel, "file could not be read; not audited"));
       continue;
@@ -1735,6 +1915,11 @@ export async function scan(target: string, options: ScanOptions = {}): Promise<S
       try {
         const data: unknown = parseJsonc(content);
         findings.push(...analyzeConfig(data, file.rel));
+        const uninterpreted = uninterpretedPermissions(data, file.rel);
+        if (uninterpreted)
+          skipped.push(
+            skippedEntry(file.rel, `${uninterpreted} are not interpreted; review them by hand`),
+          );
       } catch {
         findings.push(
           finding(
@@ -1781,7 +1966,7 @@ export async function scan(target: string, options: ScanOptions = {}): Promise<S
   return {
     tool: TOOL_NAME,
     version: VERSION,
-    target: redact(target),
+    target: redact(singleLine(target)),
     filesInspected,
     configurationsFound,
     summary,

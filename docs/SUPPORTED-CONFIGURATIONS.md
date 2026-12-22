@@ -28,8 +28,16 @@ clean, complete audit. Their content is still secret-scanned.
 | `.aider.conf.yml` / `.aider.conf.yaml`                                                                                                                     | Aider         |
 | any other `*.json`, `*.jsonc`, `*.toml`, `*.yaml`, `*.yml` whose name contains `mcp` as a word (`mcp.yaml`, `mcp-servers.toml`, `cline_mcp_settings.json`) | MCP (generic) |
 
-`.gemini/settings.json` is read with the `mcpServers` shape; Gemini-specific
-permission settings in it are not interpreted.
+`.gemini/settings.json` is read with the `mcpServers` shape, including
+`httpUrl` and `trust`. When it also has `tools`, `coreTools`, `allowedTools`,
+`autoAccept` or `security`, and when `opencode.json` has `permission` or
+`tools` (top level or per agent), those settings are not interpreted: the file
+is listed as not audited and the exit code is 1.
+
+Claude Code settings read besides `permissions.allow`:
+`permissions.defaultMode`, `permissions.additionalDirectories` and
+`enableAllProjectMcpServers`. `hooks` are **not** evaluated, although they run
+commands: review them by hand.
 
 Which files are in scope is decided by `.gitignore` with Git semantics
 (root and nested files, negations included); see `docs/GITIGNORE.md`.

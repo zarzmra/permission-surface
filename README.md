@@ -105,6 +105,13 @@ contains fictional risky configuration for demonstration.
 
 ## Output
 
+`--format json` prints one document: `tool`, `version`, `target`,
+`filesInspected`, `configurationsFound`, `unsupportedConfigurations`,
+`secretScan`, `complete`, `skipped[]` (`file`, `reason`), `summary` (counts per
+severity, before the display filter), `severityFilter` (only with
+`--severity`) and `findings[]` (`id`, `severity`, `title`, `file`, `evidence`,
+`source`, `remediation`, and `line`/`server` when known).
+
 ```text
 permission-surface
 Target
@@ -161,6 +168,11 @@ JavaScript entry point launched by the npm `.cmd` shim.
   a short or plain-word secret in a name could still be shown. Known
   credential shapes are always redacted and secret values are never printed
   as evidence.
+- Claude Code `hooks` run commands but are not evaluated.
+- UTF-16 files are read only when they start with a byte order mark; without
+  one they look binary and are out of scope.
+- Medium findings do not fail the run: a project whose only problem is, for
+  example, `Bash(rm:*)` (AG005) exits 0. Read the summary, not only the exit code.
 - Gitleaks is not bundled; git-history scanning is out of scope.
 - Secret detection covers what the Secretlint recommended preset reports
   plus the supplemental OpenAI/GitHub rules above. The preset validates some

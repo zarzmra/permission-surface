@@ -4,6 +4,35 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- Permissions in Claude Code's prefix form (`Bash(rm:*)`, `Bash(sudo:*)`,
+  `Bash(bash:*)`, `Bash(curl:*)`, `Bash(:*)`) were reported as clean. They now
+  raise the same findings as `Bash(rm *)`.
+- `permissions.defaultMode: "bypassPermissions"` (AG003), broad
+  `permissions.additionalDirectories` (AG004), `enableAllProjectMcpServers`
+  (AG008) and Gemini CLI `trust: true` (AG005) are detected.
+- Literal secrets are detected in server arguments (`--api-key VALUE`,
+  `API_TOKEN=VALUE`, `--header "Authorization: Bearer VALUE"`) and in nested
+  server keys such as `oauth.clientSecret` (AG002).
+- Inline code is detected behind `env`, versioned interpreters
+  (`python3.12`), Windows `.exe` names and a `command` that includes its
+  arguments (AG003).
+- Control characters and bidirectional overrides in names and paths are
+  replaced with U+FFFD, so a scanned repository cannot clear the terminal or
+  forge report lines.
+- A hostile `.gitignore` pattern with many `*` no longer hangs the scan.
+- Gemini CLI and OpenCode permission settings, which are not interpreted, now
+  make the analysis explicitly incomplete instead of clean.
+
+### Fixed (second review)
+
+- `.cursor/rules/*.mdc` and other non-JSON files under `.cursor/` and
+  `.vscode/` are no longer parsed as JSON configuration.
+- JSON files with a byte order mark are parsed; UTF-16 text with a byte order
+  mark is secret-scanned instead of being treated as binary.
+- Remote servers declared with Gemini CLI's `httpUrl` are recognized.
+
 ### CI
 
 - Each job now packs the package, installs the tarball into a clean project

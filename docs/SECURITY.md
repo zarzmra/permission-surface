@@ -15,4 +15,10 @@ handling follows Git semantics exactly as documented in
 `docs/GITIGNORE.md`; a sensitive or configuration file hidden by
 `.gitignore` never silently disappears from the audit. Evidence redaction also
 covers generic secret-shaped tokens in server/tool names, path segments, host
-labels, and file names.
+labels, and file names. Control characters and bidirectional overrides in
+names are shown as U+FFFD, so scanned content cannot alter the report.
+
+This is not a certified security product, and a clean result is not proof that
+a configuration is safe. It checks the patterns in `docs/RULES.md`, in the
+files and formats of `docs/SUPPORTED-CONFIGURATIONS.md`; Claude Code `hooks`,
+the behavior of the servers themselves and git history are out of scope.
