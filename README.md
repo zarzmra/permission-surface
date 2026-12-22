@@ -144,13 +144,7 @@ name without reading their contents.
 
 ## Supported environments
 
-Node.js 24+. The current GitHub Actions matrix has passed on Ubuntu, macOS,
-and Windows; each job runs the frozen-lockfile install, full check, and coverage suite, then packs the package with `npm pack`, installs the tarball into a clean project outside the repository (with the repository's `dist/` moved away) and runs the installed CLI through `npx` and its bin shim (`--version`, `--help`, invalid command and option exit codes). On Windows, creating file symlinks may require a privilege
-the test process does not have, so only those privilege-dependent file-symlink
-tests are skipped with an explicit reason. Directory-symlink coverage runs
-through a junction, and CLI exit-code checks invoke `node dist/cli.js`, the
-JavaScript entry point launched by the npm `.cmd` shim.
-
+Node.js 24+. The release CI gate verifies Ubuntu and Windows: each job runs the frozen-lockfile install, full check, and coverage suite, then packs the package with `npm pack`, installs the tarball into a clean project outside the repository (with the repository's `dist/` moved away) and runs the installed CLI through `npx` and its bin shim (`--version`, `--help`, invalid command and option exit codes). macOS is not included in the current release gate and has not been validated for this release; compatibility should not be inferred. On Windows, creating file symlinks may require a privilege the test process does not have, so only those privilege-dependent file-symlink tests are skipped with an explicit reason. Directory-symlink coverage runs through a junction, and CLI exit-code checks invoke `node dist/cli.js`, the JavaScript entry point launched by the npm `.cmd` shim.
 ## Limitations
 
 - Not a certified security product; it cannot detect every vulnerability.
