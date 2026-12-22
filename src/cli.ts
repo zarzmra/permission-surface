@@ -5,6 +5,7 @@ import { Command, CommanderError } from "commander";
 import {
   TOOL_NAME,
   VERSION,
+  display,
   exitCodeFor,
   explain,
   formatTerminal,
@@ -58,7 +59,7 @@ export function createProgram(): Command {
             );
           process.exitCode = exitCodeFor(result);
         } catch (err) {
-          console.error(err instanceof Error ? err.message : String(err));
+          console.error(display(err instanceof Error ? err.message : String(err)));
           process.exitCode = 2;
         }
       },
@@ -99,7 +100,7 @@ export async function main(argv: string[] = process.argv): Promise<number> {
       // --help / --version exit 0; every usage error exits 2.
       return err.exitCode === 0 ? 0 : 2;
     }
-    console.error(err instanceof Error ? err.message : String(err));
+    console.error(display(err instanceof Error ? err.message : String(err)));
     return 2;
   }
 }

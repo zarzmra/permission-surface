@@ -20,7 +20,7 @@ reported as stable rules AG001–AG010 with remediation.
 - Secret detection via the `@secretlint/core` recommended preset, plus
   supplemental rules for key formats the preset does not report (OpenAI
   `sk-proj-`/`sk-svcacct-`/`sk-admin-`, GitHub `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`
-  and `github_pat_`); values always redacted.
+  and `github_pat_`); values are redacted.
 - Parses `mcpServers`, VS Code `servers`, and OpenCode `mcp` configuration shapes,
   including `.claude.json` (with nested per-project `mcpServers`) and JSONC
   (comments/trailing commas, e.g. `.vscode/mcp.json`).
@@ -105,6 +105,13 @@ contains fictional risky configuration for demonstration.
 
 ## Output
 
+`--format json` prints one document: `tool`, `version`, `target`,
+`filesInspected`, `configurationsFound`, `unsupportedConfigurations`,
+`secretScan`, `complete`, `skipped[]` (`file`, `reason`), `summary` (counts per
+severity, before the display filter), `severityFilter` (only with
+`--severity`) and `findings[]` (`id`, `severity`, `title`, `file`, `evidence`,
+`source`, `remediation`, and `line`/`server` when known).
+
 ```text
 permission-surface
 Target
@@ -159,8 +166,15 @@ JavaScript entry point launched by the npm `.cmd` shim.
   listed as not audited instead of silently skipped.
 - Evidence redaction of generic values is heuristic (secret-shaped tokens);
   a short or plain-word secret in a name could still be shown. Known
-  credential shapes are always redacted and secret values are never printed
+  credential shapes are redacted and secret values are never printed
   as evidence.
+- Hooks and helper commands (`apiKeyHelper`, `statusLine`, ...) are read as
+  text, never executed. Any hook that runs a command, a tool or a model keeps
+  the analysis incomplete (exit 1); see `docs/HOOKS.md`.
+- UTF-16 files are read only when they start with a byte order mark; without
+  one they look binary and are out of scope.
+- Medium findings do not fail the run: a project whose only problem is, for
+  example, `Bash(rm:*)` (AG005) exits 0. Read the summary, not only the exit code.
 - Gitleaks is not bundled; git-history scanning is out of scope.
 - Secret detection covers what the Secretlint recommended preset reports
   plus the supplemental OpenAI/GitHub rules above. The preset validates some

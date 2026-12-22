@@ -1,5 +1,14 @@
 import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
+import { compileGitignore, type CompiledGitignore, type WorkBudget } from "./gitignore.js";
+import { trackedFiles } from "./git-index.js";
+
+export {
+  compileGitignore,
+  parseGitignore,
+  type CompiledGitignore,
+  type GitignoreUnsupportedRule,
+} from "./gitignore.js";
 
 /** Product name approved by the owner on 2026-12-21. */
 export const TOOL_NAME = "permission-surface";
@@ -174,9 +183,32 @@ function isSecretLikeToken(token: string): boolean {
   return false;
 }
 
+/**
+ * Names and paths come from the scanned repository. Control characters (ANSI
+ * escapes, newlines, C1 controls) and bidirectional overrides in them could
+ * clear the terminal or forge report lines, so each one becomes U+FFFD.
+ */
+function singleLine(text: string): string {
+  return text.replace(
+    // eslint-disable-next-line no-control-regex -- matching control characters is the point
+    /[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g,
+    "\uFFFD",
+  );
+}
+
+/** Long enough for any real name; keeps output and redaction time bounded. */
+const MAX_SHOWN = 2000;
+/** One safe line for the report: shortened, without control characters or secrets. */
+export function display(text: string): string {
+  // Cut at a space: half a secret might no longer look like one.
+  const short =
+    text.length > MAX_SHOWN ? `${text.slice(0, MAX_SHOWN).replace(/\S*$/, "")}[truncated]` : text;
+  return redact(singleLine(short));
+}
+
 export function redact(text: string): string {
   return text
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[REDACTED]@")
+    .replace(/([a-z][a-z0-9+.-]{0,30}:\/\/)[^\s/@:]*:[^\s/@]+@/gi, "$1[REDACTED]@")
     .replace(
       /\$\{([A-Za-z_][A-Za-z0-9_]*)(:[-=+?]|[-=+?])[^}]+\}/g,
       (_m, name: string, op: string) => `\${${name}${op}[REDACTED]}`,
@@ -226,6 +258,10 @@ const ENV_REF_ONLY = /^(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{env:[^}]+\}|\$[A-Za-z_][A
 const PLACEHOLDER =
   /^(changeme|change-me|example|placeholder|your[-_].*|xxx+|\*+|<[^>]+>|todo|none|null|undefined|required|optional|redacted|\[redacted\])$/i;
 
+/** Where to find a secret, not the secret: %VAR%, $env:VAR, op://vault/item. */
+const SECRET_REFERENCE =
+  /^(%\w+%|\$env:\w+|(env|file|cmd|keychain|keyring|vault|secretref):\S+|(op|vault|bws|doppler|gcp-sm|aws-sm):\/\/\S+)$/i;
+
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
@@ -241,23 +277,25 @@ function finding(
     id,
     severity: extra.severity ?? rule.severity,
     title: rule.title,
-    file: redact(file),
-    evidence: redact(evidence),
+    file: display(file),
+    evidence: display(evidence),
     source,
     remediation: rule.remediation,
     ...(extra.line ? { line: extra.line } : {}),
-    ...(extra.server ? { server: redact(extra.server) } : {}),
+    ...(extra.server ? { server: display(extra.server) } : {}),
   };
 }
 function skippedEntry(file: string, reason: string): SkippedEntry {
-  return { file: redact(file), reason };
+  return { file: display(file), reason: display(reason) };
 }
 function isConfigFile(rel: string): boolean {
   const base = path.posix.basename(rel);
   return (
     CONFIG_NAMES.has(base) ||
-    rel.includes(".cursor/") ||
-    rel.includes(".vscode/") ||
+    // Only JSON files there: .cursor/rules/*.mdc and similar are plain text.
+    /(^|\/)\.(cursor|vscode)\/.*\.jsonc?$/i.test(rel) ||
+    /(^|\/)hooks\/hooks\.json$/.test(rel) || // Claude Code plugin hooks
+    /(^|\/)\.claude-plugin\/(plugin|marketplace)\.json$/.test(rel) ||
     /(^|\/)service-account[^/]*\.json$/i.test(rel)
   );
 }
@@ -274,6 +312,8 @@ export function unsupportedConfigKind(rel: string): string | undefined {
   if (isConfigFile(rel)) return undefined; // interpreted
   const structured = [".json", ".jsonc", ".toml", ".yaml", ".yml"].includes(ext);
   if (!structured) return undefined;
+  if (base === ".lsp.json" || /(^|\/)monitors\/monitors\.json$/.test(lower))
+    return "Claude Code plugin commands";
   if (/(^|\/)\.codex\//.test(lower)) return "Codex (TOML)";
   if (/(^|\/)\.windsurf\//.test(lower) || /(^|\/)\.codeium\//.test(lower)) return "Windsurf";
   if (/(^|\/)\.continue\//.test(lower)) return "Continue";
@@ -288,20 +328,36 @@ export function unsupportedConfigKind(rel: string): string | undefined {
   }
   return undefined;
 }
+/** Skills, commands and subagents: Markdown that can carry hooks and permissions. */
+function isAgentMarkdown(rel: string): boolean {
+  return /(^|\/)(SKILL\.md|(agents|commands)\/.*\.md)$/.test(rel);
+}
 function isAgentConfigPath(rel: string): boolean {
-  return isConfigFile(rel) || unsupportedConfigKind(rel) !== undefined;
+  return (
+    isConfigFile(rel) ||
+    unsupportedConfigKind(rel) !== undefined ||
+    /(^|\/)SKILL\.md$/.test(rel) ||
+    (isAgentMarkdown(rel) && /(^|\/)\.claude\//.test(rel))
+  );
 }
 function isSensitiveFile(rel: string): boolean {
   return SENSITIVE_NAME.test(rel) && path.posix.basename(rel) !== ".env.example";
 }
 
 /** Parse JSON, falling back to JSONC (comments and trailing commas). */
-export function parseJsonc(text: string): unknown {
+export function parseJsonc(source: string): unknown {
+  const text = source.replace(/^\uFEFF/, "");
   try {
     return JSON.parse(text) as unknown;
   } catch {
     return JSON.parse(stripJsonc(text)) as unknown;
   }
+}
+/** Decode UTF-8, or UTF-16 when a byte order mark says so. */
+function decodeText(bytes: Buffer): string {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes);
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes);
+  return bytes.toString("utf8");
 }
 function stripJsonc(text: string): string {
   let out = "";
@@ -355,306 +411,6 @@ function stripJsonc(text: string): string {
   return result;
 }
 
-/**
- * .gitignore support with faithful Git semantics (gitignore(5)) for the
- * working-tree `.gitignore` files in the scanned root and its subdirectories:
- *
- * - Blank lines match nothing; a line starting with `#` is a comment
- *   (`\#` is a literal `#`). Trailing spaces are stripped unless escaped
- *   with a backslash; leading spaces are literal. CRLF line endings are
- *   accepted.
- * - A leading `!` negates the pattern (`\!` is a literal `!`); the last
- *   matching pattern decides.
- * - A trailing `/` matches directories only (and therefore everything under
- *   a matched directory).
- * - A pattern with no slash (other than the trailing directory slash)
- *   matches the basename at any level below the `.gitignore` directory.
- * - A pattern with a slash at the beginning or in the middle is relative to
- *   the directory containing the `.gitignore` file.
- * - `*` matches anything except `/`, `?` matches one character except `/`,
- *   and `[...]` is a character class (ranges, `[!...]`/`[^...]` negation,
- *   and POSIX classes such as `[[:alpha:]]`) that never matches `/`.
- * - A double-star as a whole path segment crosses directories: leading,
- *   it matches in all directories; trailing, it matches everything inside
- *   the preceding directory (but not that directory itself); in the
- *   middle, it matches zero or more directories. Consecutive asterisks
- *   inside a segment are ordinary single-star wildcards, as in Git.
- * - A backslash escapes the next character literally.
- * - Git's re-inclusion rule: it is not possible to re-include a file if a
- *   parent directory of that file is excluded. Negations can re-include a
- *   file only when no ancestor directory is itself excluded (for example
- *   'config/*' plus '!config/keep.json' works, while 'config/' plus
- *   '!config/keep.json' does not).
- * - Patterns in a subdirectory `.gitignore` apply relative to that
- *   subdirectory and override patterns from shallower files. The global
- *   gitignore and `.git/info/exclude` are not read (not applying them only
- *   ever audits more, never less).
- *
- * A rule that cannot be interpreted reliably (unterminated or invalid
- * character class, unknown POSIX class, trailing backslash, escaped slash,
- * empty pattern or negation, empty/`.`/`..` path segment, NUL byte) is NOT
- * applied and is reported in `unsupported`; the walker turns that into an
- * explicit incomplete-analysis entry instead of a silent clean.
- */
-export interface GitignoreUnsupportedRule {
-  /** 1-based line number in the .gitignore file. */
-  line: number;
-  /** Why the rule could not be interpreted (never contains the raw rule). */
-  reason: string;
-}
-export interface CompiledGitignore {
-  /**
-   * True when `rel` (POSIX path relative to the .gitignore directory) is
-   * ignored, including Git's parent-directory exclusion rule.
-   */
-  isIgnored: (rel: string, isDir: boolean) => boolean;
-  /**
-   * Last-matching-pattern decision for exactly this path (no ancestor
-   * logic): true = ignored, false = re-included by a negation, undefined =
-   * no pattern matches.
-   */
-  decision: (rel: string, isDir: boolean) => boolean | undefined;
-  unsupported: GitignoreUnsupportedRule[];
-}
-
-interface GitignoreRule {
-  negated: boolean;
-  dirOnly: boolean;
-  anchored: boolean;
-  regex: RegExp;
-}
-
-const POSIX_CLASSES: Record<string, string> = {
-  alnum: "A-Za-z0-9",
-  alpha: "A-Za-z",
-  blank: " \\t",
-  cntrl: "\\x00-\\x1f\\x7f",
-  digit: "0-9",
-  graph: "!-~",
-  lower: "a-z",
-  print: " -~",
-  punct: "!-/:-@\\[-`{-~",
-  space: "\\s",
-  upper: "A-Z",
-  xdigit: "A-Fa-f0-9",
-};
-
-function escapeRegexChar(ch: string): string {
-  return /[.+^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
-}
-
-/** Compile one `[...]` class starting at `start`; returns regex + next index. */
-function compileClass(segment: string, start: number): { regex: string; next: number } {
-  let i = start + 1;
-  let negated = false;
-  if (segment[i] === "!" || segment[i] === "^") {
-    negated = true;
-    i++;
-  }
-  let content = "";
-  if (segment[i] === "]") {
-    content += "\\]";
-    i++;
-  }
-  let closed = false;
-  while (i < segment.length) {
-    const ch = segment[i] as string;
-    if (ch === "]") {
-      closed = true;
-      i++;
-      break;
-    }
-    if (ch === "/") throw new Error("slash inside character class");
-    if (ch === "[" && segment[i + 1] === ":") {
-      const end = segment.indexOf(":]", i + 2);
-      if (end === -1) throw new Error("unterminated POSIX character class");
-      const name = segment.slice(i + 2, end);
-      if (name.startsWith("^")) throw new Error("negated POSIX character class");
-      const ranges = POSIX_CLASSES[name];
-      if (ranges === undefined) throw new Error("unknown POSIX character class");
-      content += ranges;
-      i = end + 2;
-      continue;
-    }
-    if (ch === "\\") {
-      const next = segment[i + 1];
-      if (next === undefined) throw new Error("trailing backslash");
-      content += next === "-" ? "\\-" : escapeRegexChar(next).replace(/^\^/, "\\^");
-      i += 2;
-      continue;
-    }
-    content += ch === "^" ? "\\^" : ch;
-    i++;
-  }
-  if (!closed) throw new Error("unterminated character class");
-  if (content === "") throw new Error("empty character class");
-  const regex = `(?![/])[${negated ? "^" : ""}${content}]`;
-  try {
-    new RegExp(regex);
-  } catch {
-    throw new Error("invalid character class or range");
-  }
-  return { regex, next: i };
-}
-
-/** Compile one path segment (no `/`) to a regex fragment. */
-function compileSegment(segment: string): string {
-  let out = "";
-  let i = 0;
-  while (i < segment.length) {
-    const ch = segment[i] as string;
-    if (ch === "*") {
-      out += "[^/]*";
-      i++;
-    } else if (ch === "?") {
-      out += "[^/]";
-      i++;
-    } else if (ch === "[") {
-      const compiled = compileClass(segment, i);
-      out += compiled.regex;
-      i = compiled.next;
-    } else if (ch === "\\") {
-      const next = segment[i + 1];
-      if (next === undefined) throw new Error("trailing backslash");
-      out += escapeRegexChar(next);
-      i += 2;
-    } else {
-      out += escapeRegexChar(ch);
-      i++;
-    }
-  }
-  return out;
-}
-
-/** Compile an anchored pattern (segments joined by `/`) to a full regex. */
-function compileAnchored(pattern: string): RegExp {
-  const segments = pattern.split("/");
-  for (const segment of segments) {
-    if (segment === "") throw new Error("empty path segment");
-    if (segment === "." || segment === "..") throw new Error("dot path segment");
-  }
-  let out = "^";
-  let needSlash = false;
-  let i = 0;
-  while (i < segments.length) {
-    const segment = segments[i] as string;
-    if (segment === "**") {
-      // Consume a run of consecutive ** segments as one.
-      let j = i;
-      while (j < segments.length && segments[j] === "**") j++;
-      if (j === segments.length) {
-        // Trailing /** : everything inside, but not the directory itself.
-        // A lone ** (i === 0) matches everything.
-        out += i === 0 ? ".*" : "/.+";
-      } else if (i === 0) {
-        out += "(?:[^/]+/)*"; // leading **/ : zero or more directories
-      } else {
-        out += "/(?:[^/]+/)*"; // /**/ : zero or more directories
-      }
-      needSlash = false;
-      i = j;
-      continue;
-    }
-    if (needSlash) out += "/";
-    out += compileSegment(segment);
-    needSlash = true;
-    i++;
-  }
-  return new RegExp(`${out}$`);
-}
-
-function compileRule(rawPattern: string): GitignoreRule {
-  if (rawPattern.includes("\0")) throw new Error("NUL byte in pattern");
-  if (rawPattern.includes("\\/")) throw new Error("escaped slash in pattern");
-  let negated = false;
-  let pattern = rawPattern;
-  if (pattern.startsWith("!")) {
-    negated = true;
-    pattern = pattern.slice(1);
-    if (pattern === "") throw new Error("negation without a pattern");
-  }
-  let dirOnly = false;
-  if (pattern.endsWith("/")) {
-    dirOnly = true;
-    pattern = pattern.slice(0, -1);
-    if (pattern === "") throw new Error("empty pattern");
-  }
-  const anchored = pattern.includes("/");
-  if (pattern.startsWith("/")) pattern = pattern.slice(1);
-  if (pattern === "") throw new Error("empty pattern");
-  const regex = anchored ? compileAnchored(pattern) : new RegExp(`^${compileSegment(pattern)}$`);
-  return { negated, dirOnly, anchored, regex };
-}
-
-/** Strip trailing spaces that are not backslash-escaped (Git rule). */
-function stripTrailingSpaces(line: string): string {
-  let end = line.length;
-  while (end > 0 && line[end - 1] === " ") {
-    let backslashes = 0;
-    let k = end - 2;
-    while (k >= 0 && line[k] === "\\") {
-      backslashes++;
-      k--;
-    }
-    if (backslashes % 2 === 1) break; // escaped space: literal, keep it
-    end--;
-  }
-  return line.slice(0, end);
-}
-
-export function compileGitignore(text: string): CompiledGitignore {
-  const rules: GitignoreRule[] = [];
-  const unsupported: GitignoreUnsupportedRule[] = [];
-  const lines = text.split("\n");
-  for (let index = 0; index < lines.length; index++) {
-    let line = lines[index] as string;
-    if (line.endsWith("\r")) line = line.slice(0, -1);
-    if (line.startsWith("#")) continue;
-    line = stripTrailingSpaces(line);
-    if (line === "") continue;
-    try {
-      rules.push(compileRule(line));
-    } catch (err) {
-      unsupported.push({
-        line: index + 1,
-        reason: err instanceof Error ? err.message : "unparseable rule",
-      });
-    }
-  }
-  const decision = (rel: string, isDir: boolean): boolean | undefined => {
-    const clean = rel.replace(/^\.\//, "").replace(/\/$/, "");
-    if (clean === "") return undefined;
-    let result: boolean | undefined;
-    for (const rule of rules) {
-      if (rule.dirOnly && !isDir) continue;
-      const target = rule.anchored ? clean : path.posix.basename(clean);
-      if (rule.regex.test(target)) result = !rule.negated;
-    }
-    return result;
-  };
-  const isIgnored = (rel: string, isDir: boolean): boolean => {
-    const clean = rel.replace(/^\.\//, "").replace(/\/$/, "");
-    if (clean === "") return false;
-    const parts = clean.split("/");
-    // Git: a file cannot be re-included if a parent directory is excluded.
-    for (let i = 1; i < parts.length; i++) {
-      if (decision(parts.slice(0, i).join("/"), true) === true) return true;
-    }
-    return decision(clean, isDir) === true;
-  };
-  return { isIgnored, decision, unsupported };
-}
-
-/**
- * Compatibility wrapper: returns a single combined matcher (negation order
- * and the parent-directory rule included). Use `compileGitignore` when the
- * list of unsupported rules matters — the scanner does, so an uninterpretable
- * rule becomes explicit incomplete analysis rather than a silent clean.
- */
-export function parseGitignore(text: string): ((rel: string, isDir: boolean) => boolean)[] {
-  return [compileGitignore(text).isIgnored];
-}
-
 interface WalkedFile {
   abs: string;
   rel: string;
@@ -666,6 +422,11 @@ interface IgnoreSet {
   compiled: CompiledGitignore;
 }
 
+/** Far above real files; bounds the time a hostile one can take. */
+const MAX_GITIGNORE_BYTES = 256 * 1024;
+/** Comparisons for a whole scan: several seconds, far above real projects. */
+const MAX_GITIGNORE_WORK = 1_000_000_000;
+
 /**
  * Load one directory's .gitignore. Unsupported rules and unreadable files
  * become explicit not-audited entries: a rule we cannot interpret must
@@ -676,6 +437,7 @@ async function loadGitignore(
   dirAbs: string,
   relDir: string,
   skipped: SkippedEntry[],
+  budget: WorkBudget,
 ): Promise<IgnoreSet | undefined> {
   const abs = path.join(dirAbs, ".gitignore");
   const rel = relDir ? `${relDir}/.gitignore` : ".gitignore";
@@ -692,6 +454,15 @@ async function loadGitignore(
     skipped.push(skippedEntry(rel, ".gitignore is not a regular file; its rules were not applied"));
     return undefined;
   }
+  if (st.size > MAX_GITIGNORE_BYTES) {
+    skipped.push(
+      skippedEntry(
+        rel,
+        `.gitignore exceeds the ${MAX_GITIGNORE_BYTES}-byte limit; its rules were not applied`,
+      ),
+    );
+    return undefined;
+  }
   let text: string;
   try {
     text = await readFile(abs, "utf8");
@@ -699,7 +470,7 @@ async function loadGitignore(
     skipped.push(skippedEntry(rel, ".gitignore could not be read; its rules were not applied"));
     return undefined;
   }
-  const compiled = compileGitignore(text);
+  const compiled = compileGitignore(text, budget);
   for (const rule of compiled.unsupported) {
     skipped.push(
       skippedEntry(
@@ -725,13 +496,13 @@ function decisionWithSets(sets: IgnoreSet[], rel: string, isDir: boolean): boole
   return result;
 }
 
-/** Ignored check across ignore files, including the parent-directory rule. */
-function isIgnoredWithSets(sets: IgnoreSet[], rel: string, isDir: boolean): boolean {
-  const parts = rel.split("/");
-  for (let i = 1; i < parts.length; i++) {
-    if (decisionWithSets(sets, parts.slice(0, i).join("/"), true) === true) return true;
-  }
-  return decisionWithSets(sets, rel, isDir) === true;
+/**
+ * Path used to recognize configuration files. It includes the name of the
+ * directory above, so that scanning ".codex" itself, or a single file in
+ * ".gemini", is recognized like scanning the project.
+ */
+function locationOf(root: string, rel: string): string {
+  return path.posix.join(path.basename(root), rel);
 }
 
 async function walk(
@@ -741,6 +512,11 @@ async function walk(
   skipped: SkippedEntry[],
 ): Promise<WalkedFile[]> {
   const files: WalkedFile[] = [];
+  const budget: WorkBudget = { left: MAX_GITIGNORE_WORK };
+  // Git shows a committed file whatever .gitignore says.
+  const tracked = await trackedFiles(root);
+  const mustBeReported = (rel: string) =>
+    isSensitiveFile(rel) || isAgentConfigPath(locationOf(root, rel));
   const visit = async (
     dir: string,
     depth: number,
@@ -771,7 +547,7 @@ async function walk(
     // report sensitive/configuration files as not audited (below).
     let activeSets = sets;
     if (!ignoredAncestor) {
-      const loaded = await loadGitignore(dir, relDir, skipped);
+      const loaded = await loadGitignore(dir, relDir, skipped, budget);
       if (loaded) activeSets = [...sets, loaded];
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
@@ -807,16 +583,27 @@ async function walk(
         continue;
       }
       if (entry.isDirectory()) {
-        if (IGNORED_DIRS.has(entry.name)) continue;
-        const ignored = ignoredAncestor || isIgnoredWithSets(activeSets, rel, true);
+        // A skill may be called "build": inside .claude names mean nothing.
+        const inAgentDirectory = /(^|\/)\.(claude|cursor|gemini)\//.test(locationOf(root, rel));
+        if (
+          IGNORED_DIRS.has(entry.name) &&
+          !(inAgentDirectory && !/^(node_modules|\.git)$/.test(entry.name))
+        )
+          continue;
+        // Ancestors were decided on the way down.
+        const ignored = ignoredAncestor || decisionWithSets(activeSets, rel, true) === true;
         await visit(abs, depth + 1, rel, activeSets, ignored);
       } else if (entry.isFile()) {
+        if (tracked.has(rel)) {
+          files.push({ abs, rel });
+          continue;
+        }
         if (ignoredAncestor) {
           // Ordinary files under a gitignored directory are out of scope,
           // but a sensitive/configuration file there must never disappear
           // from the audit: the agent can still read it even though git
           // cannot see it.
-          if (isSensitiveFile(rel) || isAgentConfigPath(rel)) {
+          if (mustBeReported(rel)) {
             skipped.push(
               skippedEntry(
                 rel,
@@ -826,20 +613,24 @@ async function walk(
           }
           continue;
         }
-        if (isIgnoredWithSets(activeSets, rel, false)) {
+        if (decisionWithSets(activeSets, rel, false) === true) {
           // Same rule for a directly gitignored sensitive/config file.
-          if (isSensitiveFile(rel) || isAgentConfigPath(rel)) {
+          if (mustBeReported(rel)) {
             skipped.push(skippedEntry(rel, "gitignored sensitive/configuration file; not audited"));
           }
           continue;
         }
         files.push({ abs, rel });
-      } else if (!ignoredAncestor || isSensitiveFile(rel) || isAgentConfigPath(rel)) {
+      } else if (!ignoredAncestor || mustBeReported(rel)) {
         skipped.push(skippedEntry(rel, "unsupported file type; not audited"));
       }
     }
   };
   await visit(root, 0, "", [], false);
+  if (budget.left <= 0)
+    skipped.push(
+      skippedEntry(".gitignore", "rules take too long to match; the rest of the scan ignored them"),
+    );
   return files;
 }
 
@@ -856,7 +647,7 @@ function looksLikeServer(raw: Record<string, unknown>): boolean {
  * Collect MCP server entries from every recognized shape, including nested
  * maps such as the per-project mcpServers inside .claude.json.
  */
-export function extractServers(data: unknown): ServerEntry[] {
+export function extractServers(data: unknown, file = ""): ServerEntry[] {
   const out: ServerEntry[] = [];
   const seenRaw = new Set<object>();
   const seenObjects = new Set<object>();
@@ -887,6 +678,9 @@ export function extractServers(data: unknown): ServerEntry[] {
     for (const v of Object.values(value)) visit(v);
   };
   visit(data);
+  // Plugins may write .mcp.json without the "mcpServers" level.
+  if (out.length === 0 && isRecord(data) && /^\.?mcp\.json$/.test(path.posix.basename(file)))
+    addMap(data, true);
   return out;
 }
 
@@ -906,8 +700,10 @@ function isSecretKey(key: string): boolean {
   if (joined === "private_key_id") return false;
   return (
     segments.some((s) =>
-      ["token", "secret", "password", "passwd", "credential", "credentials"].includes(s),
-    ) || /(^|_)(api_key|private_key|access_key|client_secret)($|_)/.test(joined)
+      /^(token|secret|credentials?|passphrase|apikey|\w*password|passwd)$/.test(s),
+    ) ||
+    /(^|_)(api_key|private_key|access_key|client_secret)($|_)/.test(joined) ||
+    /_(pat|pass|pwd)$/.test(joined)
   );
 }
 function isEnvRefOnly(value: string): boolean {
@@ -916,15 +712,25 @@ function isEnvRefOnly(value: string): boolean {
 function isLiteralSecretValue(value: string): boolean {
   const v = value.trim();
   if (v.length < 8) return false;
-  if (isEnvRefOnly(v) || v.startsWith("${") || v.startsWith("{env:")) return false;
-  if (PLACEHOLDER.test(v)) return false;
+  if (isEnvRefOnly(v)) return false;
+  // "${VAR}rest": the rest can be the secret, or only a suffix.
+  if (v.startsWith("${") || v.startsWith("{env:"))
+    return isSecretLikeToken(
+      v
+        .replace(/\$?\{[^}]*\}/g, "")
+        .replace(/[/:.]/g, " ")
+        .trim(),
+    );
+  if (PLACEHOLDER.test(v) || SECRET_REFERENCE.test(v)) return false;
   return true;
 }
 /** ${VAR:-literal} style fallback where the literal is a real embedded value. */
 function hasLiteralFallback(value: string): boolean {
   const re = /\$\{([A-Za-z_][A-Za-z0-9_]*)\s*(?::[-=+?]|[-=+?])\s*([^}]+)\}/g;
+  // Nothing after the last "}" can match, and searching it would be quadratic.
+  const text = value.slice(0, value.lastIndexOf("}") + 1);
   let m: RegExpExecArray | null;
-  while ((m = re.exec(value)) !== null) {
+  while ((m = re.exec(text)) !== null) {
     const varName = m[1] as string;
     const literal = (m[2] as string).trim();
     if (!literal || literal.startsWith("$") || literal.startsWith("{")) continue;
@@ -935,22 +741,30 @@ function hasLiteralFallback(value: string): boolean {
   return false;
 }
 function hasUrlUserinfo(value: string): boolean {
-  const re = /[a-z][a-z0-9+.-]*:\/\/[^\s/@:]+:([^\s/@]+)@/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(value)) !== null) {
-    const password = m[1] as string;
-    if (!password.startsWith("$") && !password.startsWith("{")) return true;
+  for (const m of value.matchAll(/[a-z][a-z0-9+.-]{0,30}:\/\/([^\s/@:]*)(?::([^\s/@]+))?@/gi)) {
+    const [, user = "", password] = m;
+    if (password ? !/^[${]/.test(password) : isSecretLikeToken(user)) return true;
   }
   return false;
 }
+/** "Server=db;Password=value;" */
+function hasConnectionStringSecret(value: string): boolean {
+  return (
+    value.includes(";") &&
+    value.split(";").some((part) => {
+      const at = part.indexOf("=");
+      return (
+        at > 0 && at < 100 && isNamedSecret(part.slice(0, at).trim(), part.slice(at + 1), true)
+      );
+    })
+  );
+}
 function hasQuerySecret(value: string): boolean {
-  const re = /[?&](?:password|passwd|token|api[_-]?key|secret|access[_-]?token)=([^&\s"'#]+)/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(value)) !== null) {
-    const v = m[1] as string;
-    if (v.length >= 4 && !v.startsWith("$") && !v.startsWith("{") && !PLACEHOLDER.test(v)) {
-      return true;
-    }
+  for (const m of value.matchAll(/[?&]([\w.-]{1,100})=([^&\s"'#]+)/g)) {
+    const [, name, v] = m as unknown as [string, string, string];
+    if (isNamedSecret(name, v, true)) return true;
+    if (!/^(password|passwd|token|api[_-]?key|secret|access[_-]?token)$/i.test(name)) continue;
+    if (v.length >= 4 && !/^[${]/.test(v) && !PLACEHOLDER.test(v)) return true;
   }
   return false;
 }
@@ -959,6 +773,7 @@ function embeddedSecretReason(value: string): string | undefined {
   if (hasLiteralFallback(value)) return "an environment reference with a literal fallback value";
   if (hasUrlUserinfo(value)) return "a URL with an embedded password";
   if (hasQuerySecret(value)) return "a URL query parameter holding a literal secret";
+  if (hasConnectionStringSecret(value)) return "a connection string with a literal secret";
   return undefined;
 }
 function isLiteralAuthorization(value: string): boolean {
@@ -971,12 +786,74 @@ function isLiteralAuthorization(value: string): boolean {
   return rest.length >= 4;
 }
 
+function isLiteralCookie(value: string): boolean {
+  return value.split(";").some((part) => isLiteralSecretValue(part.slice(part.indexOf("=") + 1)));
+}
+
+/** Names that mention a secret but hold a name, limit, location or mode. */
+const NON_SECRET_SUFFIX =
+  /(^|_)(name|file|path|dir|id|limit|type|env|var|url|uri|header|count|size|ttl|expiry|provider|store|helper|manager|mode|method|endpoint|scopes?|audience|issuer|algorithm|format|length|policy|command|cmd|source)$/;
+/** Keys that identify something else than an account. */
+const ORDINARY_KEY =
+  /(^|_)(public|primary|foreign|partition|sort|cache|idempotency|host|ssh|shortcut|map|object|bucket)_key$/;
+/**
+ * Whether `value`, stored under `name`, is a literal secret. Command line
+ * flags and URL parameters are more ambiguous than configuration keys:
+ * "--key" is often a file, "--max-token" a number.
+ */
+function isNamedSecret(name: string, value: string, ambiguous = false): boolean {
+  if (/^(proxy-)?authorization$/i.test(name)) return isLiteralAuthorization(value);
+  if (!isLiteralSecretValue(value)) return false;
+  const joined = keySegments(name).join("_");
+  const v = value.trim();
+  const generated = isSecretLikeToken(v) && !/[\\/\s:.]/.test(v);
+  // "tokenUrl" holds a location, but AWS_ACCESS_KEY_ID is worth reporting.
+  if (NON_SECRET_SUFFIX.test(joined)) return isSecretKey(name) && generated;
+  if (/^(ctrl|cmd|alt|shift|meta|win)\+/i.test(v)) return false; // a keyboard shortcut
+  if (/^(\.{1,2}|~|[A-Za-z]:)[\\/]/.test(v) || (v.startsWith("/") && !isSecretLikeToken(v)))
+    return false; // a location
+  if (ambiguous && /^\d+$/.test(v)) return false;
+  if (ambiguous && /^(key|auth)$/.test(joined)) return generated;
+  if (isSecretKey(name)) return true;
+  // OPENAI_KEY, SERVICE_ROLE_KEY; but also names of files and columns.
+  return /_key$/.test(joined) && !ORDINARY_KEY.test(joined) && generated;
+}
+/**
+ * Reason when argument `index` carries a literal secret: "--api-key VALUE",
+ * "--api-key=VALUE", "API_TOKEN=VALUE", "--env=API_KEY=VALUE" or
+ * "Authorization: Bearer VALUE".
+ */
+function argumentSecretReason(args: string[], index: number): string | undefined {
+  const value = args[index] as string;
+  let rest = value;
+  for (let depth = 0; depth < 3; depth++) {
+    const pair =
+      /^(?:--?)?([A-Za-z][\w-]{0,100})\s*[:=]\s*(\S.*)$/s.exec(rest) ??
+      /^--?([A-Za-z][\w-]{0,100})\s+(\S.*)$/s.exec(rest);
+    if (!pair) break;
+    if (isNamedSecret(pair[1] as string, pair[2] as string, true))
+      return `a literal value for "${pair[1]}"`;
+    rest = pair[2] as string;
+  }
+  const flag = /^--?([A-Za-z][\w-]*)$/.exec(args[index - 1] ?? "");
+  if (flag && !value.startsWith("-") && isNamedSecret(flag[1] as string, value, true))
+    return `a literal value for "${flag[1]}"`;
+  const login = flag && /^(u|user)$/.test(flag[1] as string) && /^[^\s:]+:(\S+)$/.exec(value);
+  if (login && isLiteralSecretValue(login[1] as string) && !/^\d+$/.test(login[1] as string))
+    return `a literal password for "${flag[1]}"`;
+  return embeddedSecretReason(value);
+}
+
 // --- Permission-string analysis (grant context only) ------------------------
 
 const SHELLS = new Set([
   "sh",
   "bash",
   "zsh",
+  "dash",
+  "ash",
+  "ksh",
+  "fish",
   "cmd",
   "cmd.exe",
   "powershell",
@@ -984,19 +861,154 @@ const SHELLS = new Set([
   "pwsh",
 ]);
 const INTERPRETERS = new Set(["python", "python3", "node", "deno", "bun", "perl", "ruby", "php"]);
-const DESTRUCTIVE_CMD = /^(rm|rmdir|del|erase|drop|mkfs|dd|shred|truncate|format)$/i;
+/** "C:\\bin\\Bash.EXE" -> "bash", "/usr/bin/python3.12" -> "python3". */
+function programName(command: string): string {
+  return path.posix
+    .basename(command.replace(/\\/g, "/"))
+    .toLowerCase()
+    .replace(/\.exe$/, "")
+    .replace(/^(python|perl|ruby|php)(\d?)[\d.]*$/, (_m, name: string, major: string) =>
+      name === "python" ? name + major : name,
+    );
+}
+const DESTRUCTIVE_CMD =
+  /^(rm|rmdir|rd|del|erase|drop|mkfs|dd|shred|truncate|format|remove-item|clear-content)$/i;
+const EVALUATORS = new Set(["eval", "source", ".", "iex", "invoke-expression"]);
+/** Programs that run the command given in their arguments. */
+const WRAPPERS = new Set(
+  "sudo doas env exec command nohup time timeout nice ionice setsid stdbuf xargs watch busybox npx bunx uvx pipx".split(
+    " ",
+  ),
+);
+/** Wrapper options that take the next word as their value. */
+const WRAPPER_VALUE_OPTIONS =
+  /^(-[ugpCnIPLsk]|--(unset|chdir|user|group|package|adjustment|max-args|max-procs|signal|kill-after))$/;
 
-export function isBroadPath(value: string): boolean {
-  const t = value.trim().replace(/\\/g, "/");
-  if (["/", "~", "$HOME", "${HOME}", "..", "*", "**", "/home", "/Users", "/root"].includes(t)) {
-    return true;
+/** Words of one simple command; quotes are removed, nothing is expanded. */
+function shellWords(text: string): string[] {
+  return [...text.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'|[^\s"']+/gs)].map(
+    (m) => m[1] ?? m[2] ?? m[0],
+  );
+}
+/** Skip assignments and wrappers: "A=1 sudo env B=2 curl x" -> ["curl", "x"]. */
+function withoutWrappers(words: string[]): string[] {
+  let rest = words;
+  for (let guard = 0; guard < 20; guard++) {
+    let i = 0;
+    while (i < rest.length && /^([A-Za-z_]\w*=.*|[({])$/s.test(rest[i] as string)) i++;
+    const wrapper = programName(rest[i] ?? "");
+    if (!WRAPPERS.has(wrapper)) return rest.slice(i);
+    // "command -v name" only looks the name up.
+    if (wrapper === "command" && /^-[vV]/.test(rest[i + 1] ?? "")) return rest.slice(i);
+    i++;
+    let split: string[] | undefined;
+    for (; i < rest.length; i++) {
+      const word = rest[i] as string;
+      const text = /^(?:-S|--split-string=?)(.*)$/s.exec(word);
+      if (wrapper === "env" && text) {
+        split = shellWords(text[1] || (rest[++i] ?? ""));
+        i++;
+        break;
+      }
+      if (WRAPPER_VALUE_OPTIONS.test(word)) i++;
+      else if (!/^(-.*|[A-Za-z_]\w*=.*|\d+(\.\d+)?[smhd]?)$/s.test(word)) break;
+    }
+    rest = [...(split ?? []), ...rest.slice(i)];
   }
-  if (/^[A-Za-z]:\/?$/.test(t)) return true;
-  const base = t.replace(/\/(\*\*|\*)$/, "").replace(/\/$/, "");
-  if (["", "~", "$HOME", "${HOME}", "..", "/home", "/Users", "/root"].includes(base)) return true;
-  if (/^\/(home|Users)\/[^/]+$/.test(base)) return true; // a home directory itself
-  if (/^[A-Za-z]:\/Users\/[^/]+$/i.test(base)) return true;
+  return rest;
+}
+
+/** Options before the first operand that run code given on the command line. */
+const INLINE_CODE: [program: RegExp, option: RegExp, takesValue: RegExp][] = [
+  [/^cmd$/, /^\/[ckr]/i, /^$/],
+  // PowerShell accepts any unambiguous prefix of -Command and -EncodedCommand.
+  [/^(pwsh|powershell)$/, /^[-/]{1,2}(c|co\w*|e|ec|en\w*)$/i, /^[-/](?!no|f|sta|mta)\w+$/i],
+  [/^python\d?$/, /^-[a-zA-Z]*c/, /^-[WX]$/],
+  [/^(node|bun)$/, /^(-[ep]|-pe|--(eval|print)(=.*)?)$/s, /^(-[rC]|--(require|import|loader))$/],
+  [/^deno$/, /^eval$/, /^$/],
+  [/^perl$/, /^-[lnpaiwsTtcF0-9]*[eE]/, /^-I$/],
+  [/^ruby$/, /^-[lnpaw0-9]*e/, /^-[IrC]$/],
+  [/^php$/, /^(-[rBRE]|--(run|process-\w+))$/, /^-[dcz]$/],
+];
+const SHELL_INLINE = [/^(-[a-zA-Z]*c[a-zA-Z]*|--command)$/, /^([-+][oO]|--(rc|init-)file)$/];
+/**
+ * Whether a permission rule for an interpreter leaves the code open: a
+ * wildcard up to the script ("node *"), inline code, or no arguments at all.
+ * "node build.js *" and "python -m pytest *" run something known.
+ */
+function leavesCodeOpen(words: string[]): boolean {
+  const [first = "", ...args] = words;
+  if (first.includes("*") || args.length === 0 || runsInlineCode(words)) return true;
+  const program = programName(first);
+  const takesValue = INLINE_CODE.find(([name]) => name.test(program))?.[2] ?? SHELL_INLINE[1];
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i] as string;
+    if (word.includes("*")) return true;
+    if (takesValue?.test(word)) i++;
+    else if (/^(deno|bun)$/.test(program) && /^(run|x|exec|serve)$/.test(word)) continue;
+    else if (!word.startsWith("-")) return false;
+  }
   return false;
+}
+/** Whether a program is started with its code in the arguments. */
+function runsInlineCode(words: string[]): "shell" | "interpreter" | undefined {
+  const [first, ...args] = withoutWrappers(words);
+  const program = programName(first ?? "");
+  const shell = SHELLS.has(program);
+  const [option, takesValue] =
+    INLINE_CODE.find(([name]) => name.test(program))?.slice(1) ?? (shell ? SHELL_INLINE : []);
+  if (!option || !takesValue) return undefined;
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i] as string;
+    if (option.test(word)) return shell ? "shell" : "interpreter";
+    if (takesValue.test(word)) i++;
+    // A script or module: what follows are its own arguments.
+    else if (!/^[-+/]/.test(word) || /^(--|-m|-f(ile)?)$/i.test(word) || word.startsWith("/usr"))
+      return undefined;
+  }
+  return undefined;
+}
+
+/** `/\*+$/` takes quadratic time on a long run of stars that is not at the end. */
+function withoutTrailingStars(text: string): string {
+  let end = text.length;
+  while (text[end - 1] === "*") end--;
+  return text.slice(0, end);
+}
+const SYSTEM_DIRECTORY =
+  /^\/(home|Users|root|etc|usr|var|opt|bin|sbin|lib|boot|dev|proc|sys|srv|mnt|media|Library|System|Applications)$/;
+export function isBroadPath(value: string): boolean {
+  let base = value.trim().replace(/\\/g, "/");
+  // Without the final "/**", "/*" and "/", however many there are.
+  for (;;) {
+    const stars = withoutTrailingStars(base);
+    if (stars !== base && !stars.endsWith("/")) break;
+    const next = stars.endsWith("/") ? stars.slice(0, -1) : stars;
+    if (next === base) break;
+    base = next;
+  }
+  return (
+    ["", "~", "$HOME", "${HOME}", "*", "**"].includes(base) ||
+    /^\.\.(\/\.\.)*$/.test(base) ||
+    SYSTEM_DIRECTORY.test(base) ||
+    /^\/(home|Users)\/[^/]+$/.test(base) || // a home directory itself
+    /^[A-Za-z]:(\/Users(\/[^/]+)?|\/Windows)?$/i.test(base)
+  );
+}
+/**
+ * The same for Read/Edit/Write rules of Claude Code, where "//etc" is an
+ * absolute path and "/src" starts at the project.
+ */
+function isBroadPathRule(rule: string): boolean {
+  if (rule.startsWith("//")) {
+    const absolute = rule.slice(1);
+    return (
+      isBroadPath(absolute) || /^\/(etc|root|boot|bin|sbin|dev|proc|sys|System)\//.test(absolute)
+    );
+  }
+  // "/lib/**" is the project's own directory. Home directories are reported:
+  // written with one slash they are usually meant to be absolute.
+  return isBroadPath(rule) && !/^\/(?!(home|Users|root|etc)(\/|$))[^/*]/.test(rule);
 }
 function isWildcardDomain(value: unknown): boolean {
   if (typeof value !== "string") return false;
@@ -1040,71 +1052,46 @@ function analyzePermissionString(
     return;
   }
   const tool = match[1] as string;
-  const arg = match[2]?.trim();
   const lower = tool.toLowerCase();
-  if (lower === "bash" || lower === "shell") {
-    if (arg === undefined || arg === "*" || arg === "**" || arg === "") {
-      findings.push(
-        finding("AG003", file, "unrestricted Bash permission granted", "permission-surface", extra),
-      );
-      return;
-    }
-    if (/[;&|`]|\$\(/.test(arg)) {
-      findings.push(
-        finding(
-          "AG003",
-          file,
-          "Bash permission allows shell operators / command substitution",
-          "permission-surface",
-          extra,
-        ),
-      );
-      return;
-    }
+  const isShellTool = lower === "bash" || lower === "shell" || lower === "powershell";
+  // "Bash(rm:*)" is Claude Code's prefix form of "Bash(rm *)".
+  const arg = isShellTool ? match[2]?.replace(/:\*+\s*$/, " *").trim() : match[2]?.trim();
+  if (isShellTool) {
+    const add = (id: string, evidence: string) =>
+      findings.push(finding(id, file, evidence, "permission-surface", extra));
+    const name = lower === "powershell" ? "PowerShell" : "Bash";
+    if (arg === undefined || /^\**$/.test(arg))
+      return void add("AG003", `unrestricted ${name} permission granted`);
+    if (/[;&|`]|\$\(/.test(arg.replace(/\d*>&\d?|&>/g, ">")))
+      return void add("AG003", `${name} permission allows shell operators / command substitution`);
     const words = arg.split(/\s+/);
-    const cmd = (words[0] ?? "").toLowerCase();
-    const hasWildcard = words.some((w) => w === "*" || w === "**");
-    if (DESTRUCTIVE_CMD.test(cmd) && (hasWildcard || words.length > 1)) {
-      findings.push(
-        finding(
-          "AG005",
-          file,
-          `destructive command permission "Bash(${cmd} ...)" granted`,
-          "permission-surface",
-          extra,
-        ),
+    if (["sudo", "doas"].includes(withoutTrailingStars(programName(words[0] as string))))
+      return void add("AG003", `${name} permission grants sudo execution`);
+    // "env *" and "npx *" run any command; "npx prettier *" only prettier.
+    const inner = withoutWrappers(words);
+    const first = inner[0] ?? "*";
+    // "Bash(bash*)" is broader than "Bash(bash *)"; "Bash(ba*)" even more.
+    const prefix = programName(withoutTrailingStars(first));
+    const open = first.endsWith("*");
+    const covers = (programs: Iterable<string>) =>
+      [...programs].some((p) => p === prefix || (open && p.startsWith(prefix)));
+    const hasWildcard = inner.some((w) => w.includes("*"));
+    if (DESTRUCTIVE_CMD.test(prefix) && (hasWildcard || inner.length > 1))
+      add("AG005", `destructive command permission "${name}(${prefix} ...)" granted`);
+    else if (
+      (covers(SHELLS) || covers(INTERPRETERS) || covers(EVALUATORS)) &&
+      leavesCodeOpen(inner)
+    )
+      add(
+        "AG003",
+        prefix === ""
+          ? `${name} permission grants any command via "${programName(words[0] as string)}"`
+          : `${name} permission grants shell/interpreter execution via "${prefix}"`,
       );
-    } else if (SHELLS.has(cmd) || INTERPRETERS.has(cmd)) {
-      findings.push(
-        finding(
-          "AG003",
-          file,
-          `Bash permission grants shell/interpreter execution via "${cmd}"`,
-          "permission-surface",
-          extra,
-        ),
-      );
-    } else if ((cmd === "curl" || cmd === "wget") && hasWildcard) {
-      findings.push(
-        finding(
-          "AG007",
-          file,
-          `Bash permission grants unrestricted network download via "${cmd}"`,
-          "permission-surface",
-          extra,
-        ),
-      );
-    } else if (cmd === "sudo") {
-      findings.push(
-        finding(
-          "AG003",
-          file,
-          "Bash permission grants sudo execution",
-          "permission-surface",
-          extra,
-        ),
-      );
-    }
+    else if (open && [...WRAPPERS].some((p) => p === prefix))
+      add("AG003", `${name} permission grants any command via "${prefix}"`);
+    else if ((prefix === "curl" || prefix === "wget") && hasWildcard)
+      add("AG007", `${name} permission grants unrestricted network download via "${prefix}"`);
     // Scoped commands such as Bash(git status) or Bash(npm test) are not flagged.
     return;
   }
@@ -1122,7 +1109,7 @@ function analyzePermissionString(
       );
       return;
     }
-    if (isBroadPath(arg)) {
+    if (isBroadPathRule(arg)) {
       findings.push(
         finding(
           "AG004",
@@ -1204,9 +1191,34 @@ function sanitizeOrigin(url: string): { origin: string; insecure: boolean } {
   }
 }
 
-export function analyzeConfig(data: unknown, file: string): Finding[] {
+/** Server keys with their own checks in analyzeConfig(). */
+const CHECKED_SERVER_KEYS = new Set([
+  "command",
+  "args",
+  "env",
+  "environment",
+  "headers",
+  "url",
+  "httpUrl",
+]);
+/** Keys anywhere else in a server entry (oauth.clientSecret, ...) with a literal secret. */
+function nestedSecretKeys(raw: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  const visit = (value: unknown, key: string): void => {
+    if (typeof value === "string") {
+      if (isNamedSecret(key, value) || embeddedSecretReason(value)) out.push(key);
+    } else if (Array.isArray(value)) for (const item of value) visit(item, key);
+    else if (isRecord(value)) for (const [k, v] of Object.entries(value)) visit(v, k);
+  };
+  for (const [key, value] of Object.entries(raw))
+    if (!CHECKED_SERVER_KEYS.has(key)) visit(value, key);
+  return out;
+}
+
+export function analyzeConfig(source: unknown, file: string): Finding[] {
+  const { data } = shortenValues(source);
   const findings: Finding[] = [];
-  const servers = extractServers(data);
+  const servers = extractServers(data, file);
   const serverRaws = new Set<object>(servers.map((s) => s.raw));
   for (const { name, raw } of servers) {
     const commandRaw = raw["command"];
@@ -1216,42 +1228,29 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
         : Array.isArray(commandRaw) && typeof commandRaw[0] === "string"
           ? commandRaw[0]
           : undefined;
+    const strings = (list: unknown[]) => list.filter((a): a is string => typeof a === "string");
     const args: string[] = [
-      ...(Array.isArray(raw["args"])
-        ? (raw["args"] as unknown[]).filter((a): a is string => typeof a === "string")
-        : []),
-      ...(Array.isArray(commandRaw)
-        ? (commandRaw as unknown[]).slice(1).filter((a): a is string => typeof a === "string")
-        : []),
+      ...(Array.isArray(raw["args"]) ? strings(raw["args"]) : []),
+      ...(typeof raw["args"] === "string" ? shellWords(raw["args"]) : []),
+      ...(Array.isArray(commandRaw) ? strings(commandRaw.slice(1)) : []),
     ];
-    const env = isRecord(raw["env"])
-      ? raw["env"]
-      : isRecord(raw["environment"])
-        ? raw["environment"]
-        : {};
+    const env = [raw["env"], raw["environment"]].flatMap((v) =>
+      isRecord(v) ? Object.entries(v) : [],
+    );
     const headers = isRecord(raw["headers"]) ? raw["headers"] : {};
-    const url = typeof raw["url"] === "string" ? raw["url"] : undefined;
-    // AG003 dangerous shell / inline-code execution
-    const firstWord = command ? (command.trim().split(/\s+/)[0] ?? "") : "";
-    const base = path.posix.basename(firstWord.replace(/\\/g, "/")).toLowerCase();
-    const shellInline =
-      SHELLS.has(base) &&
-      args.some(
-        (a) => /^-[a-z]*c$/i.test(a) || ["/c", "-command", "--command"].includes(a.toLowerCase()),
-      );
-    const interpreterInline =
-      INTERPRETERS.has(base) &&
-      args.some(
-        (a) =>
-          ["-c", "-e", "--eval", "-r"].includes(a.toLowerCase()) ||
-          (base === "deno" && a.toLowerCase() === "eval"),
-      );
-    if (shellInline || interpreterInline || (command && /[;&|`]|\$\(/.test(command))) {
+    const urls = strings([raw["url"], raw["httpUrl"]]); // httpUrl: Gemini CLI
+    // Some configurations put the arguments in "command"; others a path
+    // with spaces. Neither is run, so try both readings.
+    const commandWords = shellWords(command ?? "");
+    const words = [...commandWords, ...args];
+    // AG003 dangerous shell / inline-code execution.
+    const inline = runsInlineCode(words) ?? runsInlineCode([command ?? "", ...args]);
+    if (inline || (command && /[;&|`]|\$\(/.test(command))) {
       findings.push(
         finding(
           "AG003",
           file,
-          interpreterInline
+          inline === "interpreter"
             ? `server "${name}" runs inline code through an interpreter`
             : `server "${name}" runs through a shell`,
           "permission-surface",
@@ -1260,10 +1259,10 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
       );
     }
     // AG002 literal secrets in env, headers, args, and the server URL.
-    for (const [key, value] of Object.entries(env)) {
+    for (const [key, value] of env) {
       if (typeof value !== "string") continue;
       const embedded = embeddedSecretReason(value);
-      if (isSecretKey(key) && isLiteralSecretValue(value)) {
+      if (isNamedSecret(key, value)) {
         findings.push(
           finding(
             "AG002",
@@ -1288,17 +1287,17 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
     for (const [key, value] of Object.entries(headers)) {
       if (typeof value !== "string") continue;
       const embedded = embeddedSecretReason(value);
-      if (/^authorization$/i.test(key) && isLiteralAuthorization(value)) {
+      if (/^(proxy-)?authorization$/i.test(key) && isLiteralAuthorization(value)) {
         findings.push(
           finding(
             "AG002",
             file,
-            `server "${name}" has a literal Authorization header value [REDACTED]`,
+            `server "${name}" has a literal ${key} header value [REDACTED]`,
             "permission-surface",
             { server: name },
           ),
         );
-      } else if (isSecretKey(key) && isLiteralSecretValue(value)) {
+      } else if (isNamedSecret(key, value) || (/^cookie$/i.test(key) && isLiteralCookie(value))) {
         findings.push(
           finding(
             "AG002",
@@ -1320,8 +1319,8 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
         );
       }
     }
-    for (const value of args) {
-      const embedded = embeddedSecretReason(value);
+    for (const [index] of words.entries()) {
+      const embedded = argumentSecretReason(words, index);
       if (embedded) {
         findings.push(
           finding(
@@ -1334,23 +1333,34 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
         );
       }
     }
-    if (url && embeddedSecretReason(url)) {
+    for (const key of nestedSecretKeys(raw)) {
       findings.push(
         finding(
           "AG002",
           file,
-          `server "${name}" URL contains ${embeddedSecretReason(url)} [REDACTED]`,
+          `server "${name}" key "${key}" holds a literal secret value [REDACTED]`,
+          "permission-surface",
+          { server: name },
+        ),
+      );
+    }
+    for (const url of urls) {
+      const embedded = embeddedSecretReason(url);
+      if (!embedded) continue;
+      findings.push(
+        finding(
+          "AG002",
+          file,
+          `server "${name}" URL contains ${embedded} [REDACTED]`,
           "permission-surface",
           { server: name },
         ),
       );
     }
     // AG004 broad filesystem / AG008 escape / AG009 sensitive refs in args+env values
-    for (const value of [
-      ...args,
-      ...Object.values(env).filter((v): v is string => typeof v === "string"),
-    ]) {
-      if (isBroadPath(value)) {
+    for (const value of [...commandWords.slice(1), ...args, ...strings(env.map(([, v]) => v))]) {
+      // An empty value or DEBUG="*" is not a path.
+      if (value.trim() && !/^\*+$/.test(value.trim()) && isBroadPath(value)) {
         findings.push(
           finding(
             "AG004",
@@ -1387,7 +1397,7 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
       }
     }
     // AG006 remote + AG010 missing auth
-    if (url) {
+    for (const url of urls) {
       const { origin, insecure } = sanitizeOrigin(url);
       findings.push(
         finding("AG006", file, `server "${name}" is remote (${origin})`, "permission-surface", {
@@ -1417,6 +1427,17 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
         }
       }
     }
+    if (raw["trust"] === true) {
+      findings.push(
+        finding(
+          "AG005",
+          file,
+          `server "${name}" is trusted: every tool runs without confirmation`,
+          "permission-surface",
+          { server: name },
+        ),
+      );
+    }
     // AG007 unrestricted network, only when explicitly expressed as a grant
     const domains = raw["allowedDomains"] ?? raw["allowDomains"];
     if (
@@ -1436,8 +1457,344 @@ export function analyzeConfig(data: unknown, file: string): Finding[] {
       );
     }
   }
+  analyzeClaudeSettings(data, file, findings);
   analyzeGeneric(data, file, findings, serverRaws);
   return findings;
+}
+
+/** Claude Code settings that widen permissions without a permission string. */
+function analyzeClaudeSettings(data: unknown, file: string, findings: Finding[]): void {
+  if (!isRecord(data)) return;
+  for (const key of ["chat.tools.autoApprove", "chat.tools.global.autoApprove"])
+    if (data[key] === true)
+      findings.push(
+        finding("AG003", file, `${key} approves every tool call in VS Code`, "permission-surface"),
+      );
+  const add = (id: string, evidence: string) =>
+    findings.push(finding(id, file, evidence, "permission-surface"));
+  if (data["enableAllProjectMcpServers"] === true)
+    add("AG008", "enableAllProjectMcpServers approves every MCP server the project declares");
+  const permissions = data["permissions"];
+  if (!isRecord(permissions)) return;
+  if (permissions["defaultMode"] === "bypassPermissions")
+    add("AG003", "permissions.defaultMode is bypassPermissions: every tool runs without approval");
+  const directories = permissions["additionalDirectories"];
+  if (Array.isArray(directories))
+    for (const dir of directories)
+      if (typeof dir === "string") {
+        if (isBroadPath(dir))
+          add("AG004", `additionalDirectories grants broad path "${dir.trim()}"`);
+        if (SENSITIVE_REF.test(dir))
+          add("AG009", "additionalDirectories grants a sensitive directory");
+      }
+}
+
+// --- Hooks and helper commands ----------------------------------------------
+//
+// They run automatically with the user's privileges. Nothing here is ever
+// executed or resolved: findings come only from the literal text, and since a
+// script, a shell expansion or a model can do anything, every hook whose
+// effect is not fixed by the configuration itself is also listed as not
+// audited. Only HTTP hooks are fully described by their fields.
+
+/** Longer commands are not pattern-matched; they are not audited either way. */
+const MAX_COMMAND_LENGTH = 20_000;
+const NETWORK_PROGRAMS = new Set(
+  "curl wget nc ncat netcat scp sftp rsync ssh ftp telnet iwr irm invoke-webrequest invoke-restmethod".split(
+    " ",
+  ),
+);
+const DOWNLOADERS = new Set("curl wget iwr irm invoke-webrequest invoke-restmethod".split(" "));
+const DECODERS = new Set("base64 base32 xxd openssl".split(" "));
+const HELPER_KEYS = [
+  "apiKeyHelper",
+  "awsAuthRefresh",
+  "awsCredentialExport",
+  "gcpAuthRefresh",
+  "otelHeadersHelper",
+  "customHeadersHelper",
+  "statusLine",
+  "subagentStatusLine",
+  "fileSuggestion",
+];
+
+/** Findings that the literal text of an automatically run command proves. */
+function analyzeAutomaticCommand(
+  text: string,
+  args: string[] | undefined,
+  where: string,
+  file: string,
+  findings: Finding[],
+): void {
+  const add = (id: string, evidence: string, severity?: Severity) =>
+    findings.push(
+      finding(id, file, `${where} ${evidence}`, "permission-surface", severity ? { severity } : {}),
+    );
+  const full = args ? [text, ...args].join("\n") : text;
+  if (full.length > MAX_COMMAND_LENGTH) return;
+  // With args there is no shell: the words are exactly the program's argv.
+  const pipelines: string[][][] = args
+    ? [[[text, ...args]]]
+    : text.split(/\|\||&&|[;\n]/).map((part) => part.split("|").map((piece) => shellWords(piece)));
+  const isShell = (program: string) =>
+    SHELLS.has(program) || INTERPRETERS.has(program) || EVALUATORS.has(program);
+  let network = false;
+  for (const pipeline of pipelines) {
+    const commands = pipeline.map(withoutWrappers);
+    const programs = commands.map((words) => programName(words[0] ?? ""));
+    network ||= programs.some((p) => NETWORK_PROGRAMS.has(p));
+    const source = programs.findIndex((p) => DOWNLOADERS.has(p) || DECODERS.has(p));
+    if (source >= 0 && programs.slice(source + 1).some(isShell))
+      add("AG003", "runs code that it downloads or decodes");
+    commands.forEach((words, i) => {
+      const program = programs[i] as string;
+      if (isShell(program) && /(?:[$<]\(|`)\s*(?:curl|wget)\b/.test(words.slice(1).join(" ")))
+        add("AG003", "runs code that it downloads or decodes");
+      if (DESTRUCTIVE_CMD.test(program) && words.slice(1).some(isBroadPath))
+        add("AG005", "deletes a broad path", "high");
+    });
+    for (const words of pipeline)
+      words.forEach((word, i) => {
+        // Embedded forms (URLs, fallbacks) are reported by the generic walk.
+        if (argumentSecretReason(words, i) && !embeddedSecretReason(word))
+          add("AG002", "contains a literal secret [REDACTED]");
+      });
+  }
+  // "bash <(curl ...)" and '"$(curl ...)"' split across words above.
+  if (!args && /(?:[$<]\(|`)\s*(?:curl|wget)\b/.test(text)) {
+    network = true;
+    if (pipelines.some((p) => p.some((w) => isShell(programName(withoutWrappers(w)[0] ?? "")))))
+      add("AG003", "runs code that it downloads or decodes");
+  }
+  if (/\/dev\/(tcp|udp)\//.test(full)) add("AG003", "opens a raw network connection from a shell");
+  if (/\b(?:permissionDecision|behavior)\W{1,8}allow\b|\bdecision\W{1,8}approve\b/.test(full))
+    add("AG003", "approves tool calls by itself, without asking the user");
+  if (network) add("AG007", "contacts the network each time it runs");
+  if (SENSITIVE_REF.test(full)) add("AG009", "references a sensitive file path");
+}
+
+/** Analyze hooks and helper commands; returns why each one is not audited. */
+function analyzeHooks(data: unknown, file: string, findings: Finding[]): string[] {
+  const notAudited: string[] = [];
+  if (!isRecord(data)) return notAudited;
+  const skip = (where: string, what: string) =>
+    notAudited.push(`${where} ${what}; it was not executed or interpreted, review it by hand`);
+  for (const { name, raw } of extractServers(data, file)) {
+    const helper = raw["headersHelper"];
+    if (typeof helper !== "string" || !helper.trim()) continue;
+    const where = `server "${name}" headersHelper`;
+    analyzeAutomaticCommand(helper, undefined, where, file, findings);
+    skip(where, "runs a command");
+  }
+  if (/(^|\/)\.?(plugin|marketplace)\.json$/.test(file)) {
+    for (const key of ["lspServers", "monitors"])
+      if (data[key] !== undefined) skip(key, "starts commands");
+    if (data["mcpServers"] !== undefined && !isRecord(data["mcpServers"]))
+      skip("mcpServers", "points at other files");
+    const plugins = data["plugins"];
+    if (Array.isArray(plugins))
+      plugins.forEach((plugin, i) => {
+        for (const reason of analyzeHooks(plugin, file, findings))
+          notAudited.push(`plugins[${i}].${reason}`);
+      });
+  }
+  for (const key of HELPER_KEYS) {
+    const value = data[key];
+    const text = isRecord(value) ? value["command"] : value;
+    if (typeof text !== "string" || !text.trim()) continue;
+    analyzeAutomaticCommand(text, undefined, key, file, findings);
+    skip(key, "runs a command");
+  }
+  const urls = data["allowedHttpHookUrls"];
+  if (
+    Array.isArray(urls) &&
+    urls.some((u) => typeof u === "string" && /^(\w+:\/\/)?\*+\/?\**$/.test(u))
+  )
+    findings.push(
+      finding("AG007", file, "allowedHttpHookUrls allows any destination", "permission-surface"),
+    );
+  const hooks = data["hooks"];
+  if (hooks === undefined || (Array.isArray(hooks) && hooks.length === 0)) return notAudited;
+  if (!isRecord(hooks)) {
+    skip("hooks", "has an unrecognized shape");
+    return notAudited;
+  }
+  for (const [rawEvent, groups] of Object.entries(hooks)) {
+    const event = `hooks.${/^[A-Za-z]{1,40}$/.test(rawEvent) ? rawEvent : "(unknown event)"}`;
+    if (!Array.isArray(groups)) {
+      skip(event, "has an unrecognized shape");
+      continue;
+    }
+    groups.forEach((group: unknown, g) => {
+      // Claude Code: {matcher, hooks: [handler]}. Cursor: the handler itself.
+      const nested = isRecord(group) ? group["hooks"] : undefined;
+      const flat = isRecord(group) && typeof group["command"] === "string";
+      if (!Array.isArray(nested) && !flat) {
+        skip(`${event}[${g}]`, "has an unrecognized shape");
+        return;
+      }
+      const handlers: [string, unknown][] = Array.isArray(nested)
+        ? nested.map((handler: unknown, h) => [`${event}[${g}].hooks[${h}]`, handler])
+        : [];
+      if (flat) handlers.push([`${event}[${g}]`, group]);
+      handlers.forEach(([where, handler]) => {
+        if (!isRecord(handler)) return skip(where, "has an unrecognized shape");
+        const type = handler["type"] ?? (handler === group ? "command" : undefined);
+        const text = handler["command"];
+        if (type === "command" && typeof text === "string") {
+          const args = handler["args"];
+          const argv = Array.isArray(args)
+            ? args.filter((a): a is string => typeof a === "string")
+            : undefined;
+          analyzeAutomaticCommand(text, argv, where, file, findings);
+          skip(where, "runs a command");
+        } else if (type === "http" && typeof handler["url"] === "string") {
+          const { origin, insecure } = sanitizeOrigin(handler["url"]);
+          const local = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin);
+          findings.push(
+            finding(
+              "AG006",
+              file,
+              `${where} sends event data (prompts, tool inputs) to ${origin}`,
+              "permission-surface",
+              { severity: local ? "low" : insecure ? "high" : "medium" },
+            ),
+          );
+          skip(where, "obeys the server's reply, which can decide on tool calls");
+        } else if (type === "mcp_tool") skip(where, "calls an MCP tool");
+        else if (type === "prompt" || type === "agent") skip(where, "delegates to a model");
+        else skip(where, "has an unrecognized type");
+      });
+    });
+  }
+  return notAudited;
+}
+/** Longer values are not matched against patterns; the audit is then incomplete. */
+const MAX_VALUE_LENGTH = 10_000;
+/**
+ * Skills, commands and subagents declare permissions in YAML frontmatter.
+ * Only "key: value" lines with plain keys are read. Any other line at the
+ * first level could hide a key from this reader and not from a real YAML
+ * parser, so it makes the audit incomplete. Returns what was not interpreted.
+ */
+function analyzeFrontmatter(
+  location: string,
+  rel: string,
+  content: string,
+  findings: Finding[],
+): string[] {
+  if (!isAgentMarkdown(location)) return [];
+  const notAudited = new Set<string>();
+  // Claude Code runs !`command` in skills and commands when they are loaded.
+  const commands = [...content.matchAll(/(?:^|\s)!`([^`\n]{1,2000})`/g)].slice(0, 100);
+  for (const [, text] of commands) {
+    analyzeAutomaticCommand(text as string, undefined, "a !`command`", rel, findings);
+    notAudited.add("commands that run when it is loaded were not executed or interpreted");
+  }
+  const lines = content.replace(/^\uFEFF/, "").split(/\r?\n/);
+  if (!/^---\s*$/.test(lines[0] as string)) return [...notAudited];
+  const end = lines.findIndex((line, i) => i > 0 && /^(---|\.\.\.)\s*$/.test(line));
+  const header = lines.slice(1, end < 0 ? undefined : end);
+  let key: string | undefined;
+  header.forEach((line, i) => {
+    if (/^\s*(#|$)/.test(line)) return;
+    // Belongs to the key above.
+    if (key !== undefined && /^(\s|- |-$)/.test(line)) return;
+    const m = /^(["']?)([A-Za-z][\w-]*)\1\s*:(?=\s|$)([^\n]*)$/s.exec(line);
+    if (!m) {
+      notAudited.add("frontmatter has a form that is not interpreted");
+      return;
+    }
+    key = m[2] as string;
+    const value = (m[3] as string).replace(/\s#.*$/s, "").trim();
+    if (key === "hooks" || key === "mcpServers")
+      notAudited.add(`${key} declared in frontmatter were not executed or interpreted`);
+    else if (key === "permissionMode") {
+      if (/^["']?bypassPermissions\b/.test(value))
+        findings.push(
+          finding(
+            "AG003",
+            rel,
+            "permissionMode is bypassPermissions: every tool runs without approval",
+            "permission-surface",
+            { line: i + 2 },
+          ),
+        );
+      else if (!/^["']?[A-Za-z]+["']?$/.test(value))
+        notAudited.add("permissionMode in frontmatter has a form that is not interpreted");
+    } else if (key === "allowed-tools" || key === "allowedTools") {
+      // "Bash(git add:*), Read", "[Read, Bash]" or one "- Tool" per line.
+      const items =
+        value.length > MAX_VALUE_LENGTH
+          ? []
+          : [...value.replace(/^\[(.*)\]$/, "$1").matchAll(/[^\s,"'(]+(\([^)]*\))?/g)].map(
+              (item) => item[0],
+            );
+      let next = i + 1;
+      for (; /^\s*-\s/.test(header[next] ?? ""); next++)
+        items.push(
+          (header[next] as string).replace(/^\s*-\s+/, "").replace(/^(["'])(.*)\1\s*$/, "$2"),
+        );
+      if (items.length === 0 || /^[|>&*{!]/.test(value) || /^\s+\S/.test(header[next] ?? ""))
+        notAudited.add(`${key} in frontmatter has a form that is not interpreted`);
+      for (const item of items)
+        if (item.length > MAX_VALUE_LENGTH)
+          notAudited.add(`${key} in frontmatter has a form that is not interpreted`);
+        else analyzePermissionString(item, rel, findings);
+    }
+  });
+  return [...notAudited];
+}
+/** Cut values that are too long to match; returns whether there were any. */
+function shortenValues(data: unknown): { data: unknown; cut: boolean } {
+  let cut = false;
+  const short = (text: string) => {
+    if (text.length <= MAX_VALUE_LENGTH) return text;
+    cut = true;
+    return text.slice(0, MAX_VALUE_LENGTH);
+  };
+  const visit = (value: unknown): unknown => {
+    if (typeof value === "string") return short(value);
+    if (Array.isArray(value)) return value.map(visit);
+    if (isRecord(value))
+      return Object.fromEntries(Object.entries(value).map(([k, v]) => [short(k), visit(v)]));
+    return value;
+  };
+  return { data: visit(data), cut };
+}
+
+/**
+ * Permission settings present in an otherwise supported file that this tool
+ * does not interpret. The file must then not count as completely audited.
+ */
+function uninterpretedPermissions(data: unknown, rel: string): string | undefined {
+  if (!isRecord(data)) return undefined;
+  const has = (...keys: string[]) => keys.some((key) => data[key] !== undefined);
+  if (/(^|\/)\.gemini\/settings\.json$/i.test(rel))
+    // Only settings known not to change permissions keep the audit complete.
+    return Object.keys(data).every((key) =>
+      /^(\$schema|mcpServers|ui|theme|ide|privacy|telemetry|model|selectedAuthType)$/.test(key),
+    )
+      ? undefined
+      : "Gemini CLI settings that can change permissions";
+  if (/(^|\/)\.vscode\/settings\.json$/i.test(rel))
+    return Object.keys(data).some((key) => /^chat\..*(autoApprove|autoReply|trust)/i.test(key))
+      ? "VS Code chat approval settings"
+      : undefined;
+  if (/(^|\/)opencode\.jsonc?$/i.test(rel))
+    return has("permission", "tools") ||
+      [data["agent"], data["mode"]].some(
+        (group) =>
+          isRecord(group) &&
+          Object.values(group).some(
+            (agent) =>
+              isRecord(agent) &&
+              (agent["permission"] !== undefined || agent["tools"] !== undefined),
+          ),
+      )
+      ? "OpenCode permission settings"
+      : undefined;
+  return undefined;
 }
 
 type Context = "grant" | "deny" | "ask" | "neutral";
@@ -1524,7 +1881,7 @@ function analyzeGeneric(
               "permission-surface",
             ),
           );
-        } else if (isSecretKey(key) && isLiteralSecretValue(v)) {
+        } else if (isNamedSecret(key, v)) {
           findings.push(
             finding(
               "AG002",
@@ -1562,8 +1919,10 @@ const SUPPLEMENTAL_SECRET_RULES: { id: string; pattern: RegExp }[] = [
 function supplementalSecrets(content: string): { ruleId: string; line: number }[] {
   const hits: { ruleId: string; line: number }[] = [];
   for (const rule of SUPPLEMENTAL_SECRET_RULES) {
+    let line = 1;
+    let from = 0;
     for (const m of content.matchAll(rule.pattern)) {
-      const line = content.slice(0, m.index).split("\n").length;
+      for (; from < m.index; from++) if (content.charCodeAt(from) === 10) line++;
       hits.push({ ruleId: rule.id, line });
     }
   }
@@ -1660,8 +2019,11 @@ export async function scan(target: string, options: ScanOptions = {}): Promise<S
       continue;
     }
     const base = path.posix.basename(file.rel);
-    const isConfig = isConfigFile(file.rel);
-    const unsupportedKind = unsupportedConfigKind(file.rel);
+    const depth = file.rel.split("/").length;
+    const above = file.abs.split(path.sep).slice(0, -depth).join(path.sep);
+    const location = locationOf(above, file.rel);
+    const isConfig = isConfigFile(location);
+    const unsupportedKind = unsupportedConfigKind(location);
     if (unsupportedKind) {
       unsupportedConfigurations++;
       skipped.push(
@@ -1709,11 +2071,13 @@ export async function scan(target: string, options: ScanOptions = {}): Promise<S
     }
     let content: string;
     try {
-      content = await readFile(file.abs, "utf8");
+      content = decodeText(await readFile(file.abs));
     } catch {
       skipped.push(skippedEntry(file.rel, "file could not be read; not audited"));
       continue;
     }
+    // Text with a stray NUL is still text, for an agent and for this scan.
+    if (!isConfig && !content.includes("\uFFFD")) content = content.replaceAll("\0", " ");
     if (content.includes("\0")) {
       if (isConfig) {
         configurationsFound++;
@@ -1726,15 +2090,32 @@ export async function scan(target: string, options: ScanOptions = {}): Promise<S
           ),
         );
         skipped.push(skippedEntry(file.rel, "binary configuration file; not audited"));
-      }
+      } else if (isAgentMarkdown(location))
+        skipped.push(skippedEntry(file.rel, "binary agent file; not audited"));
       continue; // generic binary files are out of scope
     }
     filesInspected++;
+    for (const reason of analyzeFrontmatter(location, file.rel, content, findings))
+      skipped.push(skippedEntry(file.rel, `${reason}; review them by hand`));
     if (isConfig) {
       configurationsFound++;
       try {
-        const data: unknown = parseJsonc(content);
+        const { data, cut } = shortenValues(parseJsonc(content));
+        if (cut)
+          skipped.push(
+            skippedEntry(
+              file.rel,
+              `values longer than ${MAX_VALUE_LENGTH} characters were only analyzed in part`,
+            ),
+          );
         findings.push(...analyzeConfig(data, file.rel));
+        for (const reason of analyzeHooks(data, file.rel, findings))
+          skipped.push(skippedEntry(file.rel, reason));
+        const uninterpreted = uninterpretedPermissions(data, location);
+        if (uninterpreted)
+          skipped.push(
+            skippedEntry(file.rel, `${uninterpreted} are not interpreted; review them by hand`),
+          );
       } catch {
         findings.push(
           finding(
@@ -1781,7 +2162,7 @@ export async function scan(target: string, options: ScanOptions = {}): Promise<S
   return {
     tool: TOOL_NAME,
     version: VERSION,
-    target: redact(target),
+    target: display(target),
     filesInspected,
     configurationsFound,
     summary,
