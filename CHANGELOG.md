@@ -31,7 +31,33 @@ All notable changes to this project will be documented in this file.
 - Gemini CLI and OpenCode permission settings, which are not interpreted, now
   make the analysis explicitly incomplete instead of clean.
 
+- An escaped wildcard in `.gitignore` (`config\*`) hid other files from the
+  audit, and the text of an invalid rule was printed. Rules are now matched by
+  a glob matcher instead of a generated regular expression, which also
+  removes the slow and aborted scans with many or long rules.
+- Long values no longer make the scan take minutes.
+- More grants are detected: `Bash(bash*)`, `Bash(env:*)`, `Bash(npx:*)`,
+  `PowerShell`, `Edit(**/*)`, `Read(//etc/**)`, `allowed-tools` and
+  `permissionMode` in the frontmatter of skills, commands and subagents, and
+  VS Code's `chat.tools.autoApprove`.
+- More literal secrets are detected: in a `command` or `args` string,
+  `--env=NAME=value`, names such as `OPENAI_KEY`, `GITHUB_PAT` or
+  `PGPASSWORD`, `Cookie` and `Proxy-Authorization` headers and URL parameters
+  such as `exaApiKey`.
+- Inline code is detected behind `env -S`, `sudo` and other wrappers, and in
+  combined options (`bash -ce`, `python3 -Ic`, `node -p`, `cmd /k`).
+- Scanning a configuration directory itself (`scan .codex`), or one of its
+  files, recognizes it like scanning the project does.
+- Gemini CLI settings other than a short list of harmless keys make the audit
+  incomplete. Plugin manifests and `.mcp.json` files without `mcpServers` are
+  analyzed.
+- A NUL byte no longer hides the rest of a text file from the secret scan.
+
 ### Fixed (second review)
+
+- Locations and references (`tokenUrl`, `--password-store`, `op://...`,
+  `%VAR%`) are not reported as secrets, and options after the script name
+  (`python3 srv.py -c cfg.toml`) are not reported as inline code.
 
 - `.cursor/rules/*.mdc` and other non-JSON files under `.cursor/` and
   `.vscode/` are no longer parsed as JSON configuration.

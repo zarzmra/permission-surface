@@ -18,12 +18,13 @@ root and in its subdirectories, with Git's semantics (gitignore(5)):
   only the root `config`, and `doc/frotz` does not match `a/doc/frotz`.
 - `*` matches anything except `/`, `?` matches one character except `/`, and
   `[...]` is a character class (ranges, `[!...]`/`[^...]` negation, POSIX
-  classes such as `[[:alpha:]]`) that never matches `/`.
+  classes such as `[[:alpha:]]`) that never matches `/`. Like Git, names are
+  compared byte by byte: `?` does not match `é`, which takes two bytes.
 - A double-star as a whole path segment crosses directories: leading, it
   matches in all directories; trailing, it matches everything inside the
   preceding directory but not that directory itself; in the middle, it
-  matches zero or more directories. Consecutive asterisks inside a segment
-  are ordinary single-star wildcards, as in Git.
+  matches zero or more directories. In a pattern without a slash,
+  consecutive asterisks are ordinary single-star wildcards, as in Git.
 - A backslash escapes the next character literally.
 - Re-inclusion follows Git's rule: a file cannot be re-included if a parent
   directory of that file is excluded. `config/*` plus `!config/keep.json`
@@ -54,8 +55,9 @@ gitignored file. Therefore:
   covers unterminated or invalid character classes, unknown or negated POSIX
   classes, a slash inside a character class, a trailing backslash, an
   escaped slash, an empty pattern or negation, an empty/`.`/`..` path
-  segment, and a NUL byte. The files such a rule might have hidden are still
+  segment, a NUL byte, and `**` next to other characters in a pattern with a
+  slash (`b**/x`), which Git versions treat differently. The files such a rule might have hidden are still
   audited normally.
-- An unreadable `.gitignore`, or one that is not a regular file, is likewise
+- An unreadable `.gitignore`, one larger than 256 KiB, or one that is not a regular file, is likewise
   listed as not audited and its rules are not applied. A symlinked
   `.gitignore` is not read; the symlink itself is reported as not audited.

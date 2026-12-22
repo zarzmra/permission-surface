@@ -1,11 +1,11 @@
 # Supported configurations
 
-| Shape                            | Clients                                                                               |
-| -------------------------------- | ------------------------------------------------------------------------------------- |
-| `mcpServers`                     | Claude Code, Claude Desktop, Cursor, generic `.mcp.json` / `mcp.json`                 |
-| `servers`                        | VS Code `.vscode/mcp.json`                                                            |
-| `mcp` / `mcp.servers`            | OpenCode `opencode.json` (v1 and v2)                                                  |
-| `permissions.allow` string lists | Claude Code style `settings.json` (`Bash(*)`, `Edit(*)`, `WebFetch(*)`, `Read(/...)`) |
+| Shape                            | Clients                                                                                                                                            |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mcpServers`                     | Claude Code (also `.claude-plugin/plugin.json`), Claude Desktop, Cursor, generic `.mcp.json` / `mcp.json` (with or without the `mcpServers` level) |
+| `servers`                        | VS Code `.vscode/mcp.json`                                                                                                                         |
+| `mcp` / `mcp.servers`            | OpenCode `opencode.json` (v1 and v2)                                                                                                               |
+| `permissions.allow` string lists | Claude Code style `settings.json` (`Bash(*)`, `Edit(*)`, `WebFetch(*)`, `Read(/...)`)                                                              |
 
 Other JSON files are still secret-scanned, but permission semantics are only
 inferred where the format explicitly expresses them.
@@ -29,10 +29,19 @@ clean, complete audit. Their content is still secret-scanned.
 | any other `*.json`, `*.jsonc`, `*.toml`, `*.yaml`, `*.yml` whose name contains `mcp` as a word (`mcp.yaml`, `mcp-servers.toml`, `cline_mcp_settings.json`) | MCP (generic) |
 
 `.gemini/settings.json` is read with the `mcpServers` shape, including
-`httpUrl` and `trust`. When it also has `tools`, `coreTools`, `allowedTools`,
-`autoAccept` or `security`, and when `opencode.json` has `permission` or
-`tools` (top level or per agent), those settings are not interpreted: the file
-is listed as not audited and the exit code is 1.
+`httpUrl` and `trust`. Any other key except `$schema`, `ui`, `theme`, `ide`,
+`privacy`, `telemetry`, `model` and `selectedAuthType` is not interpreted. The
+same applies to `permission` and `tools` in `opencode.json` (top level or per
+agent) and to VS Code's `chat.*.autoApprove` settings. The file is then listed
+as not audited and the exit code is 1.
+
+In the YAML frontmatter of Claude Code skills, commands and subagents, only
+`allowed-tools` (simple lists) and `permissionMode` are read; `hooks`,
+`mcpServers` and other forms are listed as not audited.
+
+Not recognized: permissions granted outside the scanned tree (user or managed
+settings, command line flags) and formats not named on this page. A clean
+result says nothing about them.
 
 Claude Code settings read besides `permissions.allow`:
 `permissions.defaultMode`, `permissions.additionalDirectories` and

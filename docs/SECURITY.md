@@ -10,9 +10,9 @@ are listed as not audited. Files over 1 MiB, directories deeper than 12,
 gitignored sensitive/config files (including inside gitignored
 directories), uninterpretable `.gitignore` rules, and unparseable configs
 are listed as not audited with a reason (`complete: false`) and force exit
-code 1 — an incomplete analysis is never reported as clean. `.gitignore`
-handling follows Git semantics exactly as documented in
-`docs/GITIGNORE.md`; a sensitive or configuration file hidden by
+code 1. This covers what the tool recognizes: a format or location that is not
+in `docs/SUPPORTED-CONFIGURATIONS.md` goes unnoticed. `.gitignore`
+handling follows Git semantics as documented in `docs/GITIGNORE.md`; a sensitive or configuration file hidden by
 `.gitignore` never silently disappears from the audit. Evidence redaction also
 covers generic secret-shaped tokens in server/tool names, path segments, host
 labels, and file names. Control characters and bidirectional overrides in
