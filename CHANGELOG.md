@@ -21,6 +21,12 @@ All notable changes to this project will be documented in this file.
 - Control characters and bidirectional overrides in names and paths are
   replaced with U+FFFD, so a scanned repository cannot clear the terminal or
   forge report lines.
+- Hooks (Claude Code settings, plugin `hooks/hooks.json`, Cursor) and helper
+  commands such as `apiKeyHelper` are analyzed as text, never executed. They
+  were ignored and the audit was reported as complete. Now every hook that runs
+  a command, a tool or a model makes it incomplete, and evident patterns
+  (`curl … | sh`, self-approval, secrets, network access) raise findings
+  (`docs/HOOKS.md`).
 - A hostile `.gitignore` pattern with many `*` no longer hangs the scan.
 - Gemini CLI and OpenCode permission settings, which are not interpreted, now
   make the analysis explicitly incomplete instead of clean.

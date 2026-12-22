@@ -20,5 +20,7 @@ names are shown as U+FFFD, so scanned content cannot alter the report.
 
 This is not a certified security product, and a clean result is not proof that
 a configuration is safe. It checks the patterns in `docs/RULES.md`, in the
-files and formats of `docs/SUPPORTED-CONFIGURATIONS.md`; Claude Code `hooks`,
-the behavior of the servers themselves and git history are out of scope.
+files and formats of `docs/SUPPORTED-CONFIGURATIONS.md`; the behavior of hooks, scripts and
+the servers themselves, and git history, are out of scope. Hooks are never
+executed, and one whose effect is not fixed by the configuration keeps the
+analysis incomplete (`docs/HOOKS.md`).

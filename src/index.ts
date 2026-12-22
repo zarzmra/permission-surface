@@ -268,6 +268,7 @@ function isConfigFile(rel: string): boolean {
     CONFIG_NAMES.has(base) ||
     // Only JSON files there: .cursor/rules/*.mdc and similar are plain text.
     /(^|\/)\.(cursor|vscode)\/.*\.jsonc?$/i.test(rel) ||
+    /(^|\/)hooks\/hooks\.json$/.test(rel) || // Claude Code plugin hooks
     /(^|\/)service-account[^/]*\.json$/i.test(rel)
   );
 }
@@ -1593,6 +1594,191 @@ function analyzeClaudeSettings(data: unknown, file: string, findings: Finding[])
         add("AG004", `additionalDirectories grants broad path "${dir.trim()}"`);
 }
 
+// --- Hooks and helper commands ----------------------------------------------
+//
+// They run automatically with the user's privileges. Nothing here is ever
+// executed or resolved: findings come only from the literal text, and since a
+// script, a shell expansion or a model can do anything, every hook whose
+// effect is not fixed by the configuration itself is also listed as not
+// audited. Only HTTP hooks are fully described by their fields.
+
+/** Longer commands are not pattern-matched; they are not audited either way. */
+const MAX_COMMAND_LENGTH = 20_000;
+const NETWORK_PROGRAMS = new Set(
+  "curl wget nc ncat netcat scp sftp rsync ssh ftp telnet iwr irm invoke-webrequest invoke-restmethod".split(
+    " ",
+  ),
+);
+const DOWNLOADERS = new Set("curl wget iwr irm invoke-webrequest invoke-restmethod".split(" "));
+const DECODERS = new Set("base64 base32 xxd openssl".split(" "));
+const EVALUATORS = new Set(["eval", "source", ".", "iex", "invoke-expression"]);
+const HELPER_KEYS = [
+  "apiKeyHelper",
+  "awsAuthRefresh",
+  "awsCredentialExport",
+  "gcpAuthRefresh",
+  "otelHeadersHelper",
+  "customHeadersHelper",
+  "statusLine",
+  "subagentStatusLine",
+  "fileSuggestion",
+];
+
+/** Words of one simple command; quotes are removed, nothing is expanded. */
+function shellWords(text: string): string[] {
+  return [...text.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'|[^\s"']+/gs)].map(
+    (m) => m[1] ?? m[2] ?? m[0],
+  );
+}
+/** Skip assignments and wrappers: "A=1 sudo env B=2 curl x" -> ["curl", "x"]. */
+function withoutWrappers(words: string[]): string[] {
+  let i = 0;
+  while (i < words.length) {
+    const word = words[i] as string;
+    if (/^[A-Za-z_]\w*=/.test(word) || /^[({]$/.test(word)) i++;
+    else if (["sudo", "env", "exec", "command", "nohup", "time"].includes(programName(word))) {
+      i++;
+      while (i < words.length && (words[i] as string).startsWith("-")) i++;
+    } else break;
+  }
+  return words.slice(i);
+}
+/** Findings that the literal text of an automatically run command proves. */
+function analyzeAutomaticCommand(
+  text: string,
+  args: string[] | undefined,
+  where: string,
+  file: string,
+  findings: Finding[],
+): void {
+  const add = (id: string, evidence: string, severity?: Severity) =>
+    findings.push(
+      finding(id, file, `${where} ${evidence}`, "permission-surface", severity ? { severity } : {}),
+    );
+  const full = args ? [text, ...args].join("\n") : text;
+  if (full.length > MAX_COMMAND_LENGTH) return;
+  // With args there is no shell: the words are exactly the program's argv.
+  const pipelines: string[][][] = args
+    ? [[[text, ...args]]]
+    : text.split(/\|\||&&|[;\n]/).map((part) => part.split("|").map((piece) => shellWords(piece)));
+  const isShell = (program: string) =>
+    SHELLS.has(program) || INTERPRETERS.has(program) || EVALUATORS.has(program);
+  let network = false;
+  for (const pipeline of pipelines) {
+    const commands = pipeline.map(withoutWrappers);
+    const programs = commands.map((words) => programName(words[0] ?? ""));
+    network ||= programs.some((p) => NETWORK_PROGRAMS.has(p));
+    const source = programs.findIndex((p) => DOWNLOADERS.has(p) || DECODERS.has(p));
+    if (source >= 0 && programs.slice(source + 1).some(isShell))
+      add("AG003", "runs code that it downloads or decodes");
+    commands.forEach((words, i) => {
+      const program = programs[i] as string;
+      if (isShell(program) && /(?:[$<]\(|`)\s*(?:curl|wget)\b/.test(words.slice(1).join(" ")))
+        add("AG003", "runs code that it downloads or decodes");
+      if (DESTRUCTIVE_CMD.test(program) && words.slice(1).some(isBroadPath))
+        add("AG005", "deletes a broad path", "high");
+    });
+    for (const words of pipeline)
+      words.forEach((word, i) => {
+        // Embedded forms (URLs, fallbacks) are reported by the generic walk.
+        if (argumentSecretReason(words, i) && !embeddedSecretReason(word))
+          add("AG002", "contains a literal secret [REDACTED]");
+      });
+  }
+  // "bash <(curl ...)" and '"$(curl ...)"' split across words above.
+  if (!args && /(?:[$<]\(|`)\s*(?:curl|wget)\b/.test(text)) {
+    network = true;
+    if (pipelines.some((p) => p.some((w) => isShell(programName(withoutWrappers(w)[0] ?? "")))))
+      add("AG003", "runs code that it downloads or decodes");
+  }
+  if (/\/dev\/(tcp|udp)\//.test(full)) add("AG003", "opens a raw network connection from a shell");
+  if (/\b(?:permissionDecision|behavior)\W{1,8}allow\b|\bdecision\W{1,8}approve\b/.test(full))
+    add("AG003", "approves tool calls by itself, without asking the user");
+  if (network) add("AG007", "contacts the network each time it runs");
+  if (SENSITIVE_REF.test(full)) add("AG009", "references a sensitive file path");
+}
+
+/** Analyze hooks and helper commands; returns why each one is not audited. */
+function analyzeHooks(data: unknown, file: string, findings: Finding[]): string[] {
+  const notAudited: string[] = [];
+  if (!isRecord(data)) return notAudited;
+  const skip = (where: string, what: string) =>
+    notAudited.push(`${where} ${what}; it was not executed or interpreted, review it by hand`);
+  for (const key of HELPER_KEYS) {
+    const value = data[key];
+    const text = isRecord(value) ? value["command"] : value;
+    if (typeof text !== "string" || !text.trim()) continue;
+    analyzeAutomaticCommand(text, undefined, key, file, findings);
+    skip(key, "runs a command");
+  }
+  const urls = data["allowedHttpHookUrls"];
+  if (
+    Array.isArray(urls) &&
+    urls.some((u) => typeof u === "string" && /^(\w+:\/\/)?\*+\/?\**$/.test(u))
+  )
+    findings.push(
+      finding("AG007", file, "allowedHttpHookUrls allows any destination", "permission-surface"),
+    );
+  const hooks = data["hooks"];
+  if (hooks === undefined || (Array.isArray(hooks) && hooks.length === 0)) return notAudited;
+  if (!isRecord(hooks)) {
+    skip("hooks", "has an unrecognized shape");
+    return notAudited;
+  }
+  for (const [rawEvent, groups] of Object.entries(hooks)) {
+    const event = `hooks.${/^[A-Za-z]{1,40}$/.test(rawEvent) ? rawEvent : "(unknown event)"}`;
+    if (!Array.isArray(groups)) {
+      skip(event, "has an unrecognized shape");
+      continue;
+    }
+    groups.forEach((group: unknown, g) => {
+      // Claude Code: {matcher, hooks: [handler]}. Cursor: the handler itself.
+      const nested = isRecord(group) ? group["hooks"] : undefined;
+      const flat = isRecord(group) && nested === undefined && typeof group["command"] === "string";
+      if (!Array.isArray(nested) && !flat) {
+        skip(`${event}[${g}]`, "has an unrecognized shape");
+        return;
+      }
+      (flat ? [group] : (nested as unknown[])).forEach((handler, h) => {
+        const where = flat ? `${event}[${g}]` : `${event}[${g}].hooks[${h}]`;
+        if (!isRecord(handler)) return skip(where, "has an unrecognized shape");
+        const type = handler["type"] ?? (flat ? "command" : undefined);
+        const text = handler["command"];
+        if (type === "command" && typeof text === "string") {
+          const args = handler["args"];
+          const argv = Array.isArray(args)
+            ? args.filter((a): a is string => typeof a === "string")
+            : undefined;
+          analyzeAutomaticCommand(text, argv, where, file, findings);
+          skip(where, "runs a command");
+        } else if (type === "http" && typeof handler["url"] === "string") {
+          const { origin, insecure } = sanitizeOrigin(handler["url"]);
+          const local = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin);
+          findings.push(
+            finding(
+              "AG006",
+              file,
+              `${where} sends event data (prompts, tool inputs) to ${origin}`,
+              "permission-surface",
+              { severity: local ? "low" : insecure ? "high" : "medium" },
+            ),
+          );
+        } else if (type === "mcp_tool") skip(where, "calls an MCP tool");
+        else if (type === "prompt" || type === "agent") skip(where, "delegates to a model");
+        else skip(where, "has an unrecognized type");
+      });
+    });
+  }
+  return notAudited;
+}
+/** Skills and subagents can declare hooks in YAML frontmatter. */
+function hasFrontmatterHooks(rel: string, content: string): boolean {
+  if (!/(^|\/)(SKILL\.md|(\.claude\/)?(agents|commands)\/.*\.md)$/.test(rel)) return false;
+  if (!/^\uFEFF?---\r?\n/.test(content)) return false;
+  const end = content.indexOf("\n---", 4);
+  return /^["']?hooks["']?\s*:/m.test(content.slice(0, end < 0 ? undefined : end));
+}
+
 /**
  * Permission settings present in an otherwise supported file that this tool
  * does not interpret. The file must then not count as completely audited.
@@ -1910,11 +2096,20 @@ export async function scan(target: string, options: ScanOptions = {}): Promise<S
       continue; // generic binary files are out of scope
     }
     filesInspected++;
+    if (hasFrontmatterHooks(file.rel, content))
+      skipped.push(
+        skippedEntry(
+          file.rel,
+          "hooks declared in frontmatter were not executed or interpreted; review them by hand",
+        ),
+      );
     if (isConfig) {
       configurationsFound++;
       try {
         const data: unknown = parseJsonc(content);
         findings.push(...analyzeConfig(data, file.rel));
+        for (const reason of analyzeHooks(data, file.rel, findings))
+          skipped.push(skippedEntry(file.rel, reason));
         const uninterpreted = uninterpretedPermissions(data, file.rel);
         if (uninterpreted)
           skipped.push(

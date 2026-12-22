@@ -168,7 +168,9 @@ JavaScript entry point launched by the npm `.cmd` shim.
   a short or plain-word secret in a name could still be shown. Known
   credential shapes are always redacted and secret values are never printed
   as evidence.
-- Claude Code `hooks` run commands but are not evaluated.
+- Hooks and helper commands (`apiKeyHelper`, `statusLine`, ...) are read as
+  text, never executed. Any hook that runs a command, a tool or a model keeps
+  the analysis incomplete (exit 1); see `docs/HOOKS.md`.
 - UTF-16 files are read only when they start with a byte order mark; without
   one they look binary and are out of scope.
 - Medium findings do not fail the run: a project whose only problem is, for

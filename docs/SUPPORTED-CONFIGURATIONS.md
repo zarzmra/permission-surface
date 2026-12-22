@@ -36,8 +36,12 @@ is listed as not audited and the exit code is 1.
 
 Claude Code settings read besides `permissions.allow`:
 `permissions.defaultMode`, `permissions.additionalDirectories` and
-`enableAllProjectMcpServers`. `hooks` are **not** evaluated, although they run
-commands: review them by hand.
+`enableAllProjectMcpServers`. Current Claude Code versions (2.1.257 and later)
+ignore `bypassPermissions` in project files; it is reported anyway because
+older versions, user settings and managed settings honor it.
+
+`hooks` and helper commands get a static text analysis and, except for HTTP
+hooks, are always listed as not audited: see [HOOKS.md](HOOKS.md).
 
 Which files are in scope is decided by `.gitignore` with Git semantics
 (root and nested files, negations included); see `docs/GITIGNORE.md`.
