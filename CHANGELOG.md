@@ -51,6 +51,16 @@ All notable changes to this project will be documented in this file.
 - Gemini CLI settings other than a short list of harmless keys make the audit
   incomplete. Plugin manifests and `.mcp.json` files without `mcpServers` are
   analyzed.
+- HTTP hooks make the audit incomplete too: Claude Code obeys the reply of the
+  server like the output of a command.
+- Frontmatter that is not made of plain `key: value` lines, `` !`command` `` in
+  skills, plugin manifests with inline hooks, language servers, monitors and
+  `headersHelper` can no longer end in a complete audit.
+- Committed files are audited even if `.gitignore` ignores them.
+- Interpreters with a known script (`Bash(python -m pytest:*)`), project paths
+  such as `Edit(/lib/**)` and empty environment values are not reported.
+- Literal secrets are detected in URLs without a user name, connection strings,
+  `--user name:password` and after a `${VAR}` reference.
 - A NUL byte no longer hides the rest of a text file from the secret scan.
 
 ### Fixed (second review)

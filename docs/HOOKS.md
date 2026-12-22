@@ -14,11 +14,11 @@ Reference: https://code.claude.com/docs/en/hooks (checked on 2026-12-21).
    The result is then `complete: false` and the exit code is 1, also when there
    are no findings.
 
-| Handler                                              | Why                                                 | Audit      |
-| ---------------------------------------------------- | --------------------------------------------------- | ---------- |
-| `command`                                            | a script or shell can do anything                   | incomplete |
-| `mcp_tool`, `prompt`, `agent`, unknown type or shape | the effect depends on a server or a model           | incomplete |
-| `http`                                               | its fields say everything: event data goes to a URL | complete   |
+| Handler                                              | Why                                                                | Audit      |
+| ---------------------------------------------------- | ------------------------------------------------------------------ | ---------- |
+| `command`                                            | a script or shell can do anything                                  | incomplete |
+| `mcp_tool`, `prompt`, `agent`, unknown type or shape | the effect depends on a server or a model                          | incomplete |
+| `http`                                               | the server's reply can decide on tool calls and change their input | incomplete |
 
 There is no list of "harmless" commands: `npm test` or `echo` also depend on
 `PATH`, on the project's scripts and on what the shell expands.
@@ -74,7 +74,7 @@ AG003 and AG007, and still incomplete:
 }
 ```
 
-AG006 (medium) and complete:
+AG006 (medium), and incomplete because of what the server may answer:
 
 ```json
 {
@@ -91,8 +91,13 @@ AG006 (medium) and complete:
 - `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`,
   `otelHeadersHelper`, `customHeadersHelper`, `statusLine`,
   `subagentStatusLine`, `fileSuggestion`.
-- Skill, subagent and command Markdown with `hooks:` in its frontmatter: listed
-  as not audited; the YAML is not interpreted.
+- Plugin manifests (`.claude-plugin/plugin.json`, `marketplace.json`) with
+  inline hooks, and `headersHelper` of MCP servers.
+- Skill, subagent and command Markdown with `hooks:` in its frontmatter, or with
+  `` !`command` `` in its text, which runs when the file is loaded: listed as
+  not audited; the YAML is not interpreted.
+- Plugin language servers and monitors (`.lsp.json`, `lspServers`,
+  `monitors/monitors.json`) are only listed as not audited.
 
 `disableAllHooks: true` does not silence them: a settings file with higher
 precedence can set it back to `false`.

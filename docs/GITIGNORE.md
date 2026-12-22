@@ -61,6 +61,14 @@ gitignored file. Therefore:
   segment, a NUL byte, and `**` next to other characters in a pattern with a
   slash (`b**/x`), which Git versions treat differently. The files such a rule might have hidden are still
   audited normally.
+- A file that is committed or staged is audited even if a rule ignores it, as
+  Git does. The list comes from `.git/index`, read directly: Git is never run,
+  because the configuration of an untrusted repository can execute commands.
+  This works when the scan starts at the top of a repository with SHA-1 objects
+  and an ordinary index. In a linked worktree, a submodule or a subdirectory,
+  tracked files that a rule ignores are not seen.
+- Matching has a fixed budget for the whole scan. If the rules use it up, no
+  more files are ignored and the analysis is reported as incomplete.
 - An unreadable `.gitignore`, one larger than 256 KiB, or one that is not a regular file, is likewise
   listed as not audited and its rules are not applied. A symlinked
   `.gitignore` is not read; the symlink itself is reported as not audited.

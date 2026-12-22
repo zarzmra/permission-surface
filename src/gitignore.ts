@@ -34,6 +34,11 @@ export interface CompiledGitignore {
   unsupported: GitignoreUnsupportedRule[];
 }
 
+/** Comparisons left; shared by all the files of a scan. */
+export interface WorkBudget {
+  left: number;
+}
+
 /** A byte, a set of bytes (`?` and `[...]`), or `*`. */
 type Token = number | Uint8Array | "*";
 /** Tokens of one path segment, or `**` as a whole segment. */
@@ -147,6 +152,7 @@ function compileSegment(segment: string): Token[] {
 function matchSequence<P>(
   pattern: P[],
   length: number,
+  budget: WorkBudget,
   isStar: (p: P) => boolean,
   matches: (p: P, index: number) => boolean,
 ): boolean {
@@ -155,6 +161,7 @@ function matchSequence<P>(
   let star = -1;
   let retry = 0;
   while (i < length) {
+    budget.left--;
     if (p < pattern.length && isStar(pattern[p] as P)) {
       star = p++;
       retry = i;
@@ -171,23 +178,26 @@ function matchSequence<P>(
 }
 const matchByte = (token: Token, byte: number): boolean =>
   typeof token === "number" ? token === byte : (token as Uint8Array)[byte] === 1;
-function matchName(tokens: Token[], name: string): boolean {
+function matchName(tokens: Token[], name: string, budget: WorkBudget): boolean {
+  budget.left--;
   // Most rules fail here: the end of the pattern is not the end of the name.
   const last = tokens.at(-1) as Token;
   if (last !== "*" && !matchByte(last, name.charCodeAt(name.length - 1))) return false;
   return matchSequence(
     tokens,
     name.length,
+    budget,
     (t) => t === "*",
     (t, i) => matchByte(t, name.charCodeAt(i)),
   );
 }
-const matchPath = (segments: Segment[], parts: string[]): boolean =>
+const matchPath = (segments: Segment[], parts: string[], budget: WorkBudget): boolean =>
   matchSequence(
     segments,
     parts.length,
+    budget,
     (s) => s === "**",
-    (s, i) => matchName(s as Token[], parts[i] as string),
+    (s, i) => matchName(s as Token[], parts[i] as string, budget),
   );
 
 function compileRule(rawPattern: string): GitignoreRule {
@@ -231,7 +241,14 @@ function stripTrailingSpaces(line: string): string {
   return line.slice(0, backslashes % 2 === 1 && end < line.length ? end + 1 : end);
 }
 
-export function compileGitignore(text: string): CompiledGitignore {
+/**
+ * With a `budget`, no rule applies once it is used up: more files are audited,
+ * never fewer, and the caller reports it.
+ */
+export function compileGitignore(
+  text: string,
+  budget: WorkBudget = { left: Infinity },
+): CompiledGitignore {
   const rules: GitignoreRule[] = [];
   const unsupported: GitignoreUnsupportedRule[] = [];
   toBytes(text.replace(/^\uFEFF/, ""))
@@ -254,10 +271,12 @@ export function compileGitignore(text: string): CompiledGitignore {
     // The last matching pattern decides, so look from the end.
     for (let i = rules.length - 1; i >= 0; i--) {
       const rule = rules[i] as GitignoreRule;
+      if (budget.left <= 0) return undefined;
       if (rule.dirOnly && !isDir) continue;
       const matched = rule.path
-        ? matchPath(rule.path, rule.negated ? folded : parts)
-        : matchName(rule.name, rule.negated ? foldedName : name);
+        ? matchPath(rule.path, rule.negated ? folded : parts, budget)
+        : matchName(rule.name, rule.negated ? foldedName : name, budget);
+      if (budget.left <= 0) return undefined;
       if (matched) return !rule.negated;
     }
     return undefined;

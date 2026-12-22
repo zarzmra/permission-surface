@@ -36,8 +36,14 @@ agent) and to VS Code's `chat.*.autoApprove` settings. The file is then listed
 as not audited and the exit code is 1.
 
 In the YAML frontmatter of Claude Code skills, commands and subagents, only
-`allowed-tools` (simple lists) and `permissionMode` are read; `hooks`,
-`mcpServers` and other forms are listed as not audited.
+lines of the form `key: value` are read, and of those only `allowed-tools`
+(simple lists) and `permissionMode` are interpreted. `hooks`, `mcpServers` and
+any other form of YAML at the first level are listed as not audited.
+
+Values longer than 10,000 characters are analyzed in part and reported as such.
+`node_modules`, `.git`, `dist`, `build`, `coverage`, `.next` and `.turbo` are not
+scanned or listed, except inside `.claude`, `.cursor` and `.gemini`, where only
+the first two are skipped.
 
 Not recognized: permissions granted outside the scanned tree (user or managed
 settings, command line flags) and formats not named on this page. A clean

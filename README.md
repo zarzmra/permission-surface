@@ -20,7 +20,7 @@ reported as stable rules AG001–AG010 with remediation.
 - Secret detection via the `@secretlint/core` recommended preset, plus
   supplemental rules for key formats the preset does not report (OpenAI
   `sk-proj-`/`sk-svcacct-`/`sk-admin-`, GitHub `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`
-  and `github_pat_`); values always redacted.
+  and `github_pat_`); values are redacted.
 - Parses `mcpServers`, VS Code `servers`, and OpenCode `mcp` configuration shapes,
   including `.claude.json` (with nested per-project `mcpServers`) and JSONC
   (comments/trailing commas, e.g. `.vscode/mcp.json`).
@@ -166,7 +166,7 @@ JavaScript entry point launched by the npm `.cmd` shim.
   listed as not audited instead of silently skipped.
 - Evidence redaction of generic values is heuristic (secret-shaped tokens);
   a short or plain-word secret in a name could still be shown. Known
-  credential shapes are always redacted and secret values are never printed
+  credential shapes are redacted and secret values are never printed
   as evidence.
 - Hooks and helper commands (`apiKeyHelper`, `statusLine`, ...) are read as
   text, never executed. Any hook that runs a command, a tool or a model keeps

@@ -113,10 +113,10 @@ describe("what can be decided from the text", () => {
     expect(ids(r)).toContain("AG002");
     expect(JSON.stringify(r) + formatTerminal(r)).not.toContain(LITERAL);
   });
-  it("HTTP hooks are interpreted: AG006 by destination, and the audit stays complete", async () => {
+  it("HTTP hooks: AG006 by destination, and incomplete, because the reply can decide on tools", async () => {
     const at = async (url: string) => {
       const r = await hook({ type: "http", url, headers: { Authorization: "Bearer $TOKEN" } });
-      expect(r.complete).toBe(true);
+      expect(r.complete).toBe(false);
       return r.findings.map((f) => `${f.id}:${f.severity}`);
     };
     expect(await at("https://x.example/hook?token_id=1")).toEqual(["AG006:medium"]);
