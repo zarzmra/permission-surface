@@ -32,6 +32,9 @@ root and in its subdirectories, with Git's semantics (gitignore(5)):
 - Patterns in a subdirectory `.gitignore` apply relative to that subdirectory
   and override patterns from shallower files. Inside an excluded directory no
   nested `.gitignore` is read, matching Git.
+- Rules that ignore are case-sensitive on every system; negations are not.
+  Git ignores case for both on macOS and Windows (`core.ignorecase`), so this
+  can only audit more files than Git shows, never fewer.
 - The global gitignore and `.git/info/exclude` are not read. Not applying
   them only ever audits more, never less.
 

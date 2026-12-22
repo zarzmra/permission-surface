@@ -52,6 +52,8 @@ describe(".gitignore", () => {
     // Windows forbids "*" and "?" in names; git check-ignore needs no files.
     const root = await project({ keep: "" });
     execFileSync("git", ["init", "-q"], { cwd: root });
+    // true by default on macOS and Windows; see the next test.
+    execFileSync("git", ["config", "core.ignorecase", "false"], { cwd: root });
     for (const rule of rules) {
       await writeFile(path.join(root, ".gitignore"), `${rule}\n`);
       let ignored = "";
@@ -70,6 +72,23 @@ describe(".gitignore", () => {
         ignored.split("\0").filter(Boolean).sort(),
       );
     }
+  });
+
+  it("where git ignores case, never hides a file that git sees", async () => {
+    const root = await project({ keep: "" });
+    execFileSync("git", ["init", "-q"], { cwd: root });
+    execFileSync("git", ["config", "core.ignorecase", "true"], { cwd: root });
+    const names = ["keep.json", "KEEP.json", "a.log", "d/Keep.json", "ÑU.json", "ñu.json"];
+    for (const rules of ["*.json\n!Keep.json", "*\n![[:upper:]]*", "*\n![A-Z]*", "*.JSON\n!Ñu*"]) {
+      await writeFile(path.join(root, ".gitignore"), `${rules}\n`);
+      const { isIgnored } = compileGitignore(rules);
+      const hidden = names.filter((n) => isIgnored(n, false));
+      for (const name of hidden) {
+        // Exits with 1 (and throws here) if git does not ignore the file.
+        execFileSync("git", ["check-ignore", "--no-index", "-q", name], { cwd: root });
+      }
+    }
+    expect(compileGitignore("*.json\n!Keep.json").isIgnored("keep.json", false)).toBe(false);
   });
 
   it("many or long rules neither abort nor stall the scan", async () => {

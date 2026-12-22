@@ -47,6 +47,11 @@ interface GitignoreRule {
   name: Token[];
 }
 
+/**
+ * ASCII only: the strings below hold bytes, not characters.
+ */
+const toLowerCase = (bytes: string): string =>
+  bytes.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
 /** One character per UTF-8 byte. */
 const toBytes = (text: string): string => Buffer.from(text, "utf8").toString("latin1");
 
@@ -193,6 +198,9 @@ function compileRule(rawPattern: string): GitignoreRule {
   if (negated) {
     pattern = pattern.slice(1);
     if (pattern === "") throw new Error("negation without a pattern");
+    // Git ignores case on macOS and Windows (core.ignorecase). Only here could
+    // telling "A" from "a" hide a file that Git sees; elsewhere it audits more.
+    pattern = toLowerCase(pattern).replaceAll("[:upper:]", "[:lower:]");
   }
   const dirOnly = pattern.endsWith("/");
   if (dirOnly) pattern = pattern.slice(0, -1);
@@ -241,12 +249,16 @@ export function compileGitignore(text: string): CompiledGitignore {
     });
   const decide = (parts: string[], isDir: boolean): boolean | undefined => {
     const name = parts.at(-1) as string;
+    const folded = parts.map(toLowerCase);
+    const foldedName = toLowerCase(name);
     // The last matching pattern decides, so look from the end.
     for (let i = rules.length - 1; i >= 0; i--) {
       const rule = rules[i] as GitignoreRule;
       if (rule.dirOnly && !isDir) continue;
-      if (rule.path ? matchPath(rule.path, parts) : matchName(rule.name, name))
-        return !rule.negated;
+      const matched = rule.path
+        ? matchPath(rule.path, rule.negated ? folded : parts)
+        : matchName(rule.name, rule.negated ? foldedName : name);
+      if (matched) return !rule.negated;
     }
     return undefined;
   };
