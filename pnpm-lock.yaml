@@ -186,8 +186,8 @@ importers:
   .:
     dependencies:
       '@secretlint/core':
-        specifier: 15.1.0
-        version: 15.1.0
+        specifier: 15.2.0
+        version: 15.2.0
       commander:
         specifier: 15.1.0
         version: 15.1.0
@@ -434,16 +434,16 @@ packages:
   '@rolldown/pluginutils@1.1.2':
     resolution: {integrity: sha512-9r1cDtD0TxNBF9lVoW3Xj29xy+K+6581w4SN++wpqCDp+PG7i6hL1iU6H3pxy0ULkApALahn4s8uvN/AsKAIWA==}
 
-  '@secretlint/core@15.1.0':
-    resolution: {integrity: sha512-HV6W5bj++fhv4Jt49btgiDDl9NWm2A1ctOgPpyZbAvowUNtZ67aJfC9qtw5uyO2mX1E4/Ccw01H/w3aOQPprsQ==}
+  '@secretlint/core@15.2.0':
+    resolution: {integrity: sha512-2hDan3YCQjDZOfZZR/c/nmp8BFeTLRUXi7ovvxUt2HW90ACZBx69lg6nxlLm1hxP7AQFSmddzyk7w48lBrjNCA==}
     engines: {node: '>=22.18.0'}
 
-  '@secretlint/profiler@15.1.0':
-    resolution: {integrity: sha512-oyMgswL3BbZDKCR2d92B41bLB1qglze9tl/HDfabl0jIjVMVlmhoXlZrdofzD/0XcTlPdgh/W0aIpi0mrcLy0w==}
+  '@secretlint/profiler@15.2.0':
+    resolution: {integrity: sha512-cwtUQ7UAD0jWvaTjDXtfoQisjAJqzW6AZZdeP5F6ESq7Hfo8vb7HG8ZUOyfz1H/c6h+Md/YUteHlQOE5myWNwA==}
     engines: {node: '>=22.18.0'}
 
-  '@secretlint/types@15.1.0':
-    resolution: {integrity: sha512-5BK7yGI/2Vaz5M8FYqSCVvBwIAXitPFy4WOgkFS9uQMsdk2iZdqYJ51+3DWx8e+R05Q46wqQ0yVS3q5WzliGsg==}
+  '@secretlint/types@15.2.0':
+    resolution: {integrity: sha512-CoZaZF7eq0K/vn2NUtsIz7SqpMCrEzaJKDCNYf1jStAoeH1emnCU9InYWNnMetr3zck3a6oL2K2g2pZttEMGsA==}
     engines: {node: '>=22.18.0'}
 
   '@textlint/regexp-string-matcher@2.0.4':
@@ -1252,10 +1252,10 @@ snapshots:
 
   '@rolldown/pluginutils@1.1.2': {}
 
-  '@secretlint/core@15.1.0':
+  '@secretlint/core@15.2.0':
     dependencies:
-      '@secretlint/profiler': 15.1.0
-      '@secretlint/types': 15.1.0
+      '@secretlint/profiler': 15.2.0
+      '@secretlint/types': 15.2.0
       '@textlint/regexp-string-matcher': 2.0.4
       debug: 4.4.3
       picomatch: 4.0.7
@@ -1263,9 +1263,9 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@secretlint/profiler@15.1.0': {}
+  '@secretlint/profiler@15.2.0': {}
 
-  '@secretlint/types@15.1.0': {}
+  '@secretlint/types@15.2.0': {}
 
   '@textlint/regexp-string-matcher@2.0.4': {}
 
