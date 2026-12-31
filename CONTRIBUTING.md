@@ -1,32 +1,43 @@
 # Contributing to permission-surface
 
-## Requirements
+Thank you for improving local AI-agent security audits.
 
-- Node.js 24 or newer
-- pnpm 12.30.1 (see `packageManager` in package.json)
+## Before you start
 
-## Setup
+1. Read [CLA.md](CLA.md). Every pull request must include this sentence in the description:
 
-Fork and clone the repository, then:
+   > I have read CLA.md and I agree to it.
 
-```sh
-pnpm install --frozen-lockfile
-pnpm check
+2. Open an issue for larger changes so we can align on direction.
+
+## Development setup
+
+```bash
+git clone https://github.com/zarzmra/permission-surface.git
+cd permission-surface
+pnpm install
+pnpm test
+pnpm lint
 ```
 
-## Development commands
+Use Node.js 20+ and pnpm. Keep changes focused: one concern per pull request.
 
-- `pnpm build` compiles TypeScript to `dist/`.
-- `pnpm test` runs the Vitest suite.
-- `pnpm coverage` runs tests with coverage.
-- `pnpm lint` and `pnpm format:check` enforce style (2 spaces, semicolons, double quotes).
+## Architecture guidelines
 
-## Pull requests
+- CLI entrypoints stay thin. Detection and scoring logic lives in pure modules.
+- Never hardcode secrets, API keys or machine-specific paths.
+- All configuration comes from flags, config files or environment variables.
+- New detectors must be pure functions with clear inputs/outputs and unit tests.
+- Avoid side effects outside of explicit report writers.
 
-Keep changes focused, add tests for behavior changes, and make sure `pnpm check` passes.
-Use conventional commit prefixes (`feat:`, `fix:`, `docs:`, `test:`, `chore:`).
+## Pull request checklist
 
-## Reporting bugs
+- [ ] CLA sentence present in the PR body
+- [ ] Tests pass
+- [ ] Lint passes
+- [ ] No secrets or hardcoded credentials introduced
+- [ ] Documentation updated if behavior changed
 
-Open an issue with the command you ran, expected and actual output, Node.js version,
-and operating system. Remove tokens, passwords, and other secrets from logs first.
+## Code of conduct
+
+See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
